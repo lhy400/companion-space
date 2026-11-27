@@ -9,7 +9,7 @@ frontend/   前端静态工程（本仓库主体）
   src/      main.js 主逻辑 / db.js SQLite 连接 / files.js 文件存储 / mem3d.js 3D 记忆原型 / style.css / markup.html
   scripts/  build.mjs Vite 内联构建
   schema.sql 表结构
-backend/    后端契约说明（Go 源码托管在平台 Git，不在本仓库）
+backend/    后端契约说明（Go 源码托管在平台 Git，不在本仓库，见 backend/README.md）
 docs/       需求定稿与交付记录
 ```
 

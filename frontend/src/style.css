@@ -265,6 +265,7 @@ button { font-family: inherit; }
 .model-row select { flex: 1; }
 .profile-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .profile-controls select { flex: 1; min-width: 140px; }
+.profile-hint { width: 100%; margin: 2px 0 0; font-size: 12px; color: var(--sub); line-height: 1.5; }
 .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
 
 /* ============ 提示 ============ */

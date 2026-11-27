@@ -38,6 +38,31 @@ function confirmDialog(text, okLabel) {
   });
 }
 
+/* 自研输入弹窗：替代 WebView 里可能被禁用的 window.prompt；返回字符串，取消 / 留空返回 null */
+function promptDialog(label, current = '', placeholder = '') {
+  return new Promise((resolve) => {
+    $('prompt-title').textContent = label;
+    const input = $('prompt-input');
+    input.value = current || '';
+    input.placeholder = placeholder;
+    $('prompt-modal').classList.remove('hidden');
+    setTimeout(() => { input.focus(); input.select(); }, 50);
+    const done = (v) => {
+      $('prompt-modal').classList.add('hidden');
+      $('prompt-ok').removeEventListener('click', onOk);
+      $('prompt-cancel').removeEventListener('click', onCancel);
+      input.removeEventListener('keydown', onKey);
+      resolve(v);
+    };
+    const onOk = () => { const v = input.value.trim(); done(v || null); };
+    const onCancel = () => done(null);
+    const onKey = (e) => { if (e.key === 'Enter') onOk(); else if (e.key === 'Escape') onCancel(); };
+    $('prompt-ok').addEventListener('click', onOk);
+    $('prompt-cancel').addEventListener('click', onCancel);
+    input.addEventListener('keydown', onKey);
+  });
+}
+
 function fmtTime(iso) {
   if (!iso) return '';
   const d = new Date(iso);
@@ -251,8 +276,11 @@ const SETTING_FIELDS = [
    日常身份不可写的模块：核心规则与家规；其余日常记录、人设卡、世界书、接口配置、备份均可改。 */
 const state = { view: 'chat', cache: {}, fetchedModels: [], sending: false, role: 'root', memTab: 'lib', memPage: 1, healthPart: '', diaryTab: 'all', rulesTab: 'rules', healthTab: 'health', scene: null, pendingFiles: [] };
 const isRoot = () => state.role === 'root';
+/* 日常身份（非 Root）只读：核心家规与安全词 */
 const READONLY_FOR_NORMAL = new Set(['rules']);
-const canWrite = (key) => state.role === 'root' || !READONLY_FOR_NORMAL.has(key);
+/* 用户侧一律只读：仅他（角色）可按过错增减，用户界面不提供新增 / 编辑 / 删除 */
+const USER_READONLY = new Set(['ledger']);
+const canWrite = (key) => !USER_READONLY.has(key) && (state.role === 'root' || !READONLY_FOR_NORMAL.has(key));
 
 /* ---------------- 放权白名单（三档） ----------------
  * direct：他提了直接上板，不经提议闸门；
@@ -276,6 +304,7 @@ const PERMISSION_ITEMS = [
   { key: 'persona', tier: 'ask', label: '性格 / 人设调整', desc: '改他是谁、语气与关系定位，先提议' },
   { key: 'mask', tier: 'ask', label: '身份面具补充', desc: '补充他眼中的我，先提议' },
   { key: 'worldbook', tier: 'ask', label: '世界书条目', desc: '补充属于你们的设定，先提议' },
+  { key: 'home_view', tier: 'ask', label: '了解我们的家 · 查看与建议', desc: '翻阅各角落的记录、熟悉我们的家；对相处方式提改进建议，先提议、我点头后才落定' },
   { key: 'rules', tier: 'block', label: '核心家规 / 安全词 / 底线', desc: '一起守的约定，锁着不改' },
   { key: 'delete', tier: 'block', label: '删除任何记录', desc: '记忆、日记、健康等记录不可由他删' },
   { key: 'password', tier: 'block', label: '密码与权限分级', desc: '身份密码、Root / 日常身份划分' },
@@ -1267,7 +1296,8 @@ async function renderList(key, containerId) {
 
   const head = document.createElement('div');
   head.className = 'list-head';
-  head.innerHTML = `<h3>${escapeHtml(mod.title)}</h3>`;
+  const readonlyTag = USER_READONLY.has(key) ? '<span class="badge muted">只读 · 由他记录</span>' : '';
+  head.innerHTML = `<h3>${escapeHtml(mod.title)}</h3>${readonlyTag}`;
   box.append(head);
 
   if (writable) {
@@ -1299,7 +1329,9 @@ async function renderList(key, containerId) {
   if (!rows.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.textContent = writable ? '还没有记录，点右上角新增第一条。' : '暂无记录。';
+    empty.textContent = writable
+      ? '还没有记录，点右上角新增第一条。'
+      : (key === 'ledger' ? '还没有过错记录；这条由他根据你的表现增减，这里只读。' : '暂无记录。');
     box.append(empty);
     return;
   }
@@ -1546,7 +1578,7 @@ async function renderCouple() {
   if (myImg && myImg.tagName === 'IMG' && myPath) bindImage(myImg, myPath);
 
   const askEdit = async (key, label, current) => {
-    const v = window.prompt(label, current || '');
+    const v = await promptDialog(label, current || '');
     if (v === null) return;
     await saveSettings({ [key]: v.trim() });
     toast('已记下 ✓');
@@ -2130,20 +2162,29 @@ async function renderChat() {
   rows.forEach((r) => {
     const mine = r.role === 'user';
     const kind = r.kind || 'speech';
-    const div = document.createElement('div');
-    div.className = kind === 'action' ? 'bubble his action' : `bubble ${mine ? 'mine' : 'his'}`;
-    const att = parseAttachment(r.attachment_ref);
-    const textHtml = r.content ? `<div class="b-text">${escapeHtml(r.content)}</div>` : '';
     const path = mine ? myPath : hisPath;
-    const avatarHtml = path
-      ? '<img class="b-avatar" alt="' + (mine ? '我' : '他') + '">'
-      : `<div class="b-avatar placeholder">${escapeHtml((mine ? '我' : hisName).slice(0, 1))}</div>`;
+    const att = parseAttachment(r.attachment_ref);
     const roleLabel = mine ? '我' : (kind === 'action' ? '动作' : '他');
-    div.innerHTML = `${avatarHtml}<div class="b-body"><div class="b-role">${roleLabel}</div>${textHtml}<small class="time">${fmtTime(r.created_at)}</small></div>`;
-    if (att.length) attachMedia(div.querySelector('.b-body'), att);
-    const av = div.querySelector('.b-avatar');
-    if (av && av.tagName === 'IMG' && path) bindImage(av, path);
-    list.append(div);
+    const avatarLabel = mine ? '我' : hisName;
+    /* 他的台词按段落 / 换行拆成多条独立气泡；我的消息与动作描写保持整段一泡 */
+    const split = !mine && kind !== 'action';
+    const parts = split
+      ? String(r.content || '').split(/\n\s*\n|\n/).map((s) => s.trim()).filter(Boolean)
+      : [String(r.content || '').trim()];
+    parts.forEach((part, idx) => {
+      const div = document.createElement('div');
+      div.className = kind === 'action' ? 'bubble his action' : `bubble ${mine ? 'mine' : 'his'}`;
+      const avatarHtml = path
+        ? '<img class="b-avatar" alt="' + (mine ? '我' : '他') + '">'
+        : `<div class="b-avatar placeholder">${escapeHtml(avatarLabel.slice(0, 1))}</div>`;
+      const textHtml = part ? `<div class="b-text">${escapeHtml(part)}</div>` : '';
+      const timeHtml = idx === 0 ? `<small class="time">${fmtTime(r.created_at)}</small>` : '';
+      div.innerHTML = `${avatarHtml}<div class="b-body"><div class="b-role">${roleLabel}</div>${textHtml}${timeHtml}</div>`;
+      if (idx === 0 && att.length) attachMedia(div.querySelector('.b-body'), att);
+      const av = div.querySelector('.b-avatar');
+      if (av && av.tagName === 'IMG' && path) bindImage(av, path);
+      list.append(div);
+    });
   });
   list.scrollTop = list.scrollHeight;
 
@@ -3080,7 +3121,8 @@ async function renderSettings() {
         <button class="ghost small" id="profile-save" type="button">存为新档案</button>
         <button class="ghost small" id="profile-update" type="button">更新当前</button>
         <button class="ghost small danger" id="profile-del" type="button">删除档案</button>
-      </div>`;
+      </div>
+      <p class="profile-hint" id="profile-hint"></p>`;
     pane.prepend(profileRow);
   }
 
@@ -3127,16 +3169,24 @@ async function renderSettings() {
   if (profileSel) {
     const refreshProfileSelect = () => {
       const list = readProfiles(s);
+      const hint = $('profile-hint');
       profileSel.replaceChildren();
       if (!list.length) {
         const o = document.createElement('option'); o.value = ''; o.textContent = '（未保存档案，使用下方单组配置）';
-        profileSel.append(o); return;
+        profileSel.append(o);
+        if (hint) hint.textContent = '还没有保存档案；填好下方地址 / 密钥 / 模型后，点「存为新档案」即可复用。';
+        return;
       }
       list.forEach((p) => {
         const o = document.createElement('option'); o.value = p.name; o.textContent = p.name;
         if (p.name === s.active_profile) o.selected = true;
         profileSel.append(o);
       });
+      if (hint) {
+        const names = list.map((p) => p.name).join('、');
+        const cur = list.find((p) => p.name === s.active_profile);
+        hint.textContent = cur ? `已存 ${list.length} 个档案：${names}；当前使用「${cur.name}」。` : `已存 ${list.length} 个档案：${names}；当前未选中档案，使用下方单组配置。`;
+      }
     };
     refreshProfileSelect();
 
@@ -3156,8 +3206,8 @@ async function renderSettings() {
     });
 
     $('profile-save').addEventListener('click', async () => {
-      const name = window.prompt('给这个中转站起个名字（如：摇光主站、备用中转 A）：');
-      if (!name || !name.trim()) return;
+      const name = await promptDialog('给这个中转站起个名字（如：摇光主站、备用中转 A）：', '', '档案名称');
+      if (!name) return;
       const profiles = readProfiles(s);
       const nm = name.trim();
       if (profiles.some((p) => p.name === nm)) { toast('已存在同名档案，可直接「更新当前」'); return; }

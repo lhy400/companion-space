@@ -1,0 +1,10 @@
+github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
+github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
+github.com/tianacloud/sdk-go v1.3.1 h1:1/aVg7LFdIb25rQp41/wJDFDOIZ/RCCEuMf0iho+fR4=
+github.com/tianacloud/sdk-go v1.3.1/go.mod h1:AOZaHOcz4zQs0GoLGOCTyAA4qr5om9xyJtFUylrlvw4=
+github.com/tianacloud/sdk-go-sqlite v1.0.2 h1:piFGwjNfCNJk+E1dehYk5sCXP2PDM21SomEwXJ7xxaM=
+github.com/tianacloud/sdk-go-sqlite v1.0.2/go.mod h1:YgeiwT6jw15jXPcLTBacKF0QNsb1EKiA220muVc36fI=
+golang.org/x/net v0.57.0 h1:K5+3DljvIuDG9/Jv9rvyMywYNFCQ9RSUY6OOTTkT+tE=
+golang.org/x/net v0.57.0/go.mod h1:KpXc8iv+r3XplLAG/f7Jsf9RPszJzdR0f58q9vGOuEU=
+golang.org/x/text v0.40.0 h1:Ub2Z6/xjgF1WrYQz2nuITOEegKFtiIy+rieRJ5lHZKs=
+golang.org/x/text v0.40.0/go.mod h1:hpnzDAfGV753zIKo+wk3u1bVKCGPbrnF7+7LBF/UHVY=

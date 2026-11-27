@@ -3,7 +3,6 @@ import './style.css';
 import './load-style.js';
 import { sql } from './db.js';
 import { filesApi, filesSupported, bindImage, uploadFile, fileUrl, pickFile as pickFileAny, pickFiles } from './files.js';
-import { mountMem3D } from './mem3d.js';
 
 document.getElementById('app').innerHTML = markup;
 
@@ -126,8 +125,12 @@ const MODULES = {
       { key: 'date', label: '日期', type: 'date' },
       { key: 'entry_type', label: '类型', type: 'select', options: [
         { value: 'event', label: '他记录的事' }, { value: 'view', label: '他对我的看法' }] },
+      { key: 'mood', label: '当时心情', type: 'select', options: [
+        { value: '', label: '（未选）' }, { value: '开心', label: '开心' }, { value: '在意', label: '在意' },
+        { value: '想念', label: '想念' }, { value: '安心', label: '安心' }, { value: '委屈', label: '委屈' },
+        { value: '生气', label: '生气' }, { value: '无奈', label: '无奈' }, { value: '平静', label: '平静' }] },
       { key: 'title', label: '标题', type: 'text', required: true },
-      { key: 'content', label: '内容', type: 'textarea' },
+      { key: 'content', label: '正文（以他的口吻写成）', type: 'textarea' },
       { key: 'tags', label: '标签', type: 'text' },
       { key: 'image_ref', label: '附件引用', type: 'text' },
     ],
@@ -195,7 +198,7 @@ const MODULES = {
   },
   worldbook: {
     table: 'worldbook',
-    title: '故事设定',
+    title: '故事书',
     fields: [
       { key: 'title', label: '条目标题', type: 'text', required: true },
       { key: 'category', label: '分类', type: 'text' },
@@ -232,6 +235,7 @@ const MODULES = {
 /* 设置分类：点进某一分类才展开对应详细设置；后续新增功能按此体系归位。 */
 const SETTING_GROUPS = [
   { key: 'relation', label: '角色与关系', desc: '他是谁、我是谁、两个人的位置', icon: '💞' },
+  { key: 'worldbook', label: '故事书', desc: '属于你们两人的设定与世界条目', icon: '🌍' },
   { key: 'appearance', label: '聊天外观', desc: '背景、气泡、氛围装饰', icon: '🎨' },
   { key: 'security', label: '权限与安全', desc: '身份密码、放权白名单、主动消息', icon: '🔒' },
   { key: 'model', label: '连接与模型', desc: '中转站、密钥、模型与回填参数', icon: '🔌' },
@@ -247,7 +251,7 @@ const SETTING_FIELDS = [
   { key: 'user_birthday', label: '我的生日（留白，可随时补）', type: 'date', category: 'relation' },
   { key: 'api_base', label: 'API 地址（OpenAI 兼容，如 https://api.openai.com/v1）', type: 'text', category: 'model', placeholder: '留空则不调用模型' },
   { key: 'api_key', label: 'API 密钥', type: 'password', category: 'model' },
-  { key: 'api_model', label: '模型（下拉选择，或点「拉取模型」从中转站获取）', type: 'model', category: 'model' },
+  { key: 'api_model', label: '② 模型（下拉选择，或点「拉取模型」从中转站获取）', type: 'model', category: 'model' },
   { key: 'temperature', label: '温度 temperature（0~2）', type: 'text', category: 'model', placeholder: '默认 0.8' },
   { key: 'top_p', label: 'top_p（0~1）', type: 'text', category: 'model', placeholder: '默认 0.9' },
   { key: 'memory_turns', label: '上下文回填：近期对话轮数', type: 'text', category: 'model', placeholder: '默认 12' },
@@ -255,6 +259,8 @@ const SETTING_FIELDS = [
   { key: 'digest_every', label: '自动整理：每聊多少轮沉淀一次（0 关闭自动）', type: 'text', category: 'model', placeholder: '默认 6' },
   { key: 'memory_profile_cap', label: '上下文回填：稳定画像常驻条数', type: 'text', category: 'model', placeholder: '默认 15' },
   { key: 'memory_summary_cap', label: '上下文回填：阶段小结条数', type: 'text', category: 'model', placeholder: '默认 3' },
+  { key: 'backend_base', label: '后端服务地址（公网后端，如 https://xxx.onrender.com；留空则直连模型中转站）', type: 'text', category: 'model', placeholder: 'https://…onrender.com' },
+  { key: 'backend_token', label: '后端访问令牌（与后端 BRIDGE_TOKEN 一致）', type: 'password', category: 'model' },
   { key: 'proactive_enabled', label: '主动发消息（页面开着时，他会主动来找你）', type: 'checkbox', category: 'security' },
   { key: 'proactive_idle_min', label: '多久没说话主动找你（分钟，默认 60）', type: 'text', category: 'security', placeholder: '60' },
   { key: 'proactive_remind', label: '到点待办，他主动来问你', type: 'checkbox', category: 'security' },
@@ -274,7 +280,7 @@ const SETTING_FIELDS = [
 
 /* 权限：root=管理员（全功能）；normal=日常身份。仅保存在当前会话内存，不写入产物。
    日常身份不可写的模块：核心规则与家规；其余日常记录、人设卡、世界书、接口配置、备份均可改。 */
-const state = { view: 'chat', cache: {}, fetchedModels: [], sending: false, role: 'root', memTab: 'lib', memPage: 1, healthPart: '', diaryTab: 'all', rulesTab: 'rules', healthTab: 'health', scene: null, pendingFiles: [] };
+const state = { view: 'chat', cache: {}, fetchedModels: [], sending: false, role: 'root', memTab: 'lib', memPage: 1, memKind: '全部', memQuery: '', healthPart: '', diaryTab: 'all', rulesTab: 'rules', healthTab: 'health', scene: null, pendingFiles: [], connView: 'list', connProfile: null };
 const isRoot = () => state.role === 'root';
 /* 日常身份（非 Root）只读：核心家规与安全词 */
 const READONLY_FOR_NORMAL = new Set(['rules']);
@@ -305,10 +311,11 @@ const PERMISSION_ITEMS = [
   { key: 'mask', tier: 'ask', label: '身份面具补充', desc: '补充他眼中的我，先提议' },
   { key: 'worldbook', tier: 'ask', label: '世界书条目', desc: '补充属于你们的设定，先提议' },
   { key: 'home_view', tier: 'ask', label: '了解我们的家 · 查看与建议', desc: '翻阅各角落的记录、熟悉我们的家；对相处方式提改进建议，先提议、我点头后才落定' },
-  { key: 'rules', tier: 'block', label: '核心家规 / 安全词 / 底线', desc: '一起守的约定，锁着不改' },
-  { key: 'delete', tier: 'block', label: '删除任何记录', desc: '记忆、日记、健康等记录不可由他删' },
-  { key: 'password', tier: 'block', label: '密码与权限分级', desc: '身份密码、Root / 日常身份划分' },
-  { key: 'secret', tier: 'block', label: 'API 密钥与中转站', desc: '密钥、地址、模型配置不外露不改' },
+  { key: 'ledger', tier: 'direct', label: '过错记录（相处账）', desc: '根据你的表现增减账目、记录跟进与销账；这一本归他记，我本人不直接改' },
+  { key: 'rules', tier: 'block', label: '核心家规 / 安全词 / 底线', desc: '一起守的约定，默认锁着；需要时可在本面板放开档位' },
+  { key: 'delete', tier: 'block', label: '删除任何记录', desc: '记忆、日记、健康等记录不可由他删（后端不提供删除工具）' },
+  { key: 'password', tier: 'block', label: '密码与权限分级', desc: '身份密码、Root / 日常身份划分，默认锁着；需要时可在本面板放开' },
+  { key: 'secret', tier: 'block', label: 'API 密钥与中转站', desc: '密钥、地址、模型配置不外露不改，默认锁着；需要时可在本面板放开' },
 ];
 
 /* 读取权限覆盖：settings 键 permissions，JSON { itemKey: { tier, on } } */
@@ -341,6 +348,11 @@ function readRecentModels(s) {
 /* 连接档案：多个中转站各存一份「命名 + 网址 + 密钥 + 默认模型」，下拉切换复用 */
 function readProfiles(s) {
   try { const p = JSON.parse(s.api_profiles || '[]'); return Array.isArray(p) ? p : []; } catch { return []; }
+}
+/* 档案下挂的模型列表：优先多模型数组，兼容旧档案单 model 字段 */
+function profileModels(p) {
+  if (Array.isArray(p.models) && p.models.length) return [...new Set(p.models.filter(Boolean))];
+  return p.model ? [p.model] : [];
 }
 function activeProfile(s) {
   return readProfiles(s).find((p) => p.name === s.active_profile) || null;
@@ -399,7 +411,7 @@ async function saveSettings(obj) {
 /* ---------------- 备份 / 导入导出 ---------------- */
 const BACKUP_TABLES = ['core_rules', 'timeline_events', 'diary', 'health_records', 'cycle_records',
   'study_tasks', 'anniversaries', 'ledger', 'chat_history', 'worldbook', 'vital_signs', 'reminders',
-  'memory_items', 'memory_summaries', 'scenes', 'scene_turns'];
+  'memory_items', 'memory_summaries', 'scenes', 'scene_turns', 'study_reports'];
 
 function dateStamp() {
   const d = new Date();
@@ -568,6 +580,15 @@ function topicScore(queryTokens, r) {
   return Math.min(1, raw + tagHit * 0.15);
 }
 
+/* 世界书条目命中判断：标题 / 分类 / 正文开头是否与当前话题有词面交集；无话题时不展开长条目 */
+function wbHit(queryTokens, r) {
+  if (!queryTokens.size) return false;
+  const tok = tokenize([r.title, r.category, String(r.content || '').slice(0, 200)].join(' '));
+  let hit = 0;
+  queryTokens.forEach((t) => { if (tok.has(t)) hit++; });
+  return hit > 0;
+}
+
 /* L1 工作记忆：活跃待办 / 健康置顶 / 学习 / 纪念日，每次必带 */
 /* 临时记忆：到期自动归档。带 expires_at 的按到期日；未填的当天事项按创建隔天兜底 */
 async function archiveExpiredTodayNotes() {
@@ -655,10 +676,17 @@ async function buildSystemParts(settings, userText) {
   const profileCap = numSetting(settings, 'memory_profile_cap', 15);
   const summaryCap = numSetting(settings, 'memory_summary_cap', 3);
 
+  /* 世界书：短规则条目常驻；长篇风格/设定库按当前话题命中才展开，未命中只留标题清单，避免每轮全量常驻 */
   const wbRes = await sql('SELECT title, category, content FROM worldbook ORDER BY id ASC');
-  const wbParts = wbRes.rows.map((r) => {
+  const wbQTok = tokenize(userText || '');
+  const WB_SHORT = 200;
+  const wbParts = [];
+  const wbDeferred = [];
+  wbRes.rows.forEach((r) => {
     const head = r.category ? `【${r.category}】${r.title}` : r.title;
-    return `${head}\n${r.content || ''}`;
+    const body = String(r.content || '');
+    if (body.length <= WB_SHORT || wbHit(wbQTok, r)) wbParts.push(`${head}\n${body}`);
+    else wbDeferred.push(r.title || head);
   });
 
   const ruleRes = await sql('SELECT category, title, content FROM core_rules ORDER BY id ASC');
@@ -672,6 +700,7 @@ async function buildSystemParts(settings, userText) {
   if (settings.system_prompt) sysParts.push(settings.system_prompt);
   if (settings.user_mask) sysParts.push('【我的身份（面具，他眼中的你）】\n' + settings.user_mask);
   if (wbParts.length) sysParts.push('【世界书设定】\n' + wbParts.join('\n\n'));
+  if (wbDeferred.length) sysParts.push('【本轮未展开的设定条目（话题未涉及，需要时再调取）】' + wbDeferred.join('、'));
   if (ruleParts.length) sysParts.push('【我们之间的规矩（必须遵守；这些约定、密码与权限你无权自行更改，任何修改都要先向我提议、经我点头同意后才生效）】\n' + ruleParts.join('\n\n'));
 
   if (state.scene) {
@@ -702,11 +731,14 @@ async function buildSystemParts(settings, userText) {
   const profileIds = new Set(profile.map((r) => r.id));
   const longMem = await loadLongMemories(topK, userText || '', profileIds);
   if (longMem.length) {
-    const memParts = longMem.map((r) => {
+    /* 分层按需读取：前列展开全文，其后只留标题与摘要，压缩常驻上下文 */
+    const FULL_BODY = 6;
+    const memParts = longMem.map((r, i) => {
       const tag = [r.kind, r.emotion_tag, r.pain_tag].filter(Boolean).join(' · ');
-      return `· [${tag}] ${r.title}${r.content ? '：' + r.content : ''}`;
+      const body = i < FULL_BODY ? (r.content || '') : (r.summary || r.content || '');
+      return `· [${tag}] ${r.title}${body ? '：' + body : ''}`;
     });
-    sysParts.push('【长期记忆（按当前话题相关度选取）】\n' + memParts.join('\n'));
+    sysParts.push('【长期记忆（按当前话题相关度选取；前列展开详情，其余只留标题与摘要）】\n' + memParts.join('\n'));
   }
   return sysParts;
 }
@@ -724,18 +756,35 @@ async function buildMessages(settings, userText) {
   const messages = [];
   if (sysParts.join('').trim()) messages.push({ role: 'system', content: sysParts.join('\n\n') });
   rows.forEach((r) => messages.push({ role: r.role === 'assistant' || r.role === 'his' ? 'assistant' : 'user', content: r.content }));
-  messages.push({ role: 'user', content: userText });
+  /* 发送链路已把本轮用户消息写入历史，历史里最后一条 user 若与 userText 相同就不再重复追加，避免模型听到两遍 */
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+  if (!lastUser || lastUser.content !== userText) {
+    messages.push({ role: 'user', content: userText });
+  }
   return messages;
 }
 
 /* ---------------- 后端通道 ----------------
-   对话与模型列表统一经 Go 后端代理；中转站地址/密钥只在后端从库读取，前端不持有、不直连上游。 */
-const BACKEND_FUNCTION_ID = 'fn-BQuffMoYyZWYS49fIicAwlmz';
+   对话与模型列表统一经 Go 后端代理；中转站地址/密钥只在后端从库读取，前端不持有、不直连上游。
+   后端地址与访问令牌存库内 settings（backend_base / backend_token），直连公网后端，不再走平台函数 SDK。 */
+const backendCfg = { base: '', token: '' };
 
-function backendFetch(path, options) {
-  const fn = window.tiana?.functions?.fetch;
-  if (typeof fn !== 'function') return Promise.reject(new Error('后端通道未就绪（functions.fetch 不可用）'));
-  return fn(BACKEND_FUNCTION_ID, path, options);
+async function refreshBackendCfg() {
+  const s = await getSettings();
+  backendCfg.base = (s.backend_base || '').trim();
+  backendCfg.token = (s.backend_token || '').trim();
+  return backendCfg;
+}
+
+async function backendFetch(path, options) {
+  const cfg = await refreshBackendCfg();
+  if (!cfg.base) throw new Error('后端地址未配置（设置里填 backend_base）');
+  const opts = options || {};
+  const headers = Object.assign({}, opts.headers || {});
+  if (cfg.token) headers['Authorization'] = 'Bearer ' + cfg.token;
+  opts.headers = headers;
+  const resp = await fetch(cfg.base.replace(/\/+$/, '') + path, opts);
+  return resp;
 }
 
 /* 调后端对话接口，返回 { reply, actions }；actions 为模型本次受控落库的动作清单 */
@@ -832,8 +881,6 @@ function streamBubbles(list, avatarPath) {
 
 /* 经 WebSocket 流式对话；renderer 承接逐段文本。通道不可用或异常时 reject，由调用方兜底非流式。 */
 function callModelStream(messages, renderer) {
-  const wsFn = window.tiana?.functions?.websocket;
-  if (typeof wsFn !== 'function') return Promise.reject(new Error('websocket 通道未就绪'));
   return new Promise((resolve, reject) => {
     let ws;
     let settled = false;
@@ -849,22 +896,27 @@ function callModelStream(messages, renderer) {
       if (err) reject(err); else resolve({ reply: renderer.fullText(), actions });
     };
 
-    Promise.resolve(wsFn(BACKEND_FUNCTION_ID, '/api/chat/ws'))
-      .then((conn) => {
-        ws = conn;
-        ws.onopen = () => { try { ws.send(JSON.stringify({ messages })); } catch (e) { finish(e); } };
-        ws.onmessage = (ev) => {
-          let msg;
-          try { msg = JSON.parse(ev.data); } catch { return; }
-          if (msg.type === 'delta') { gotDelta = true; renderer.append(msg.text || ''); }
-          else if (msg.type === 'actions') { actions = Array.isArray(msg.actions) ? msg.actions : []; }
-          else if (msg.type === 'done') { finish(null); }
-          else if (msg.type === 'error') { finish(new Error(msg.message || '流式返回错误')); }
-        };
-        ws.onerror = () => finish(gotDelta ? null : new Error('流式连接异常'));
-        ws.onclose = () => finish(null);
-      })
-      .catch((e) => finish(e));
+    (async () => {
+      const cfg = await refreshBackendCfg();
+      if (!cfg.base) throw new Error('后端地址未配置（设置里填 backend_base）');
+      const wsBase = cfg.base.replace(/^http/, 'ws');
+      const qs = cfg.token ? '?token=' + encodeURIComponent(cfg.token) : '';
+      const conn = new WebSocket(wsBase.replace(/\/+$/, '') + '/api/chat/ws' + qs);
+      ws = conn;
+      conn.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === 'delta') { gotDelta = true; renderer.append(msg.text || ''); }
+        else if (msg.type === 'actions') { actions = Array.isArray(msg.actions) ? msg.actions : []; }
+        else if (msg.type === 'done') { finish(null); }
+        else if (msg.type === 'error') { finish(new Error(msg.message || '流式返回错误')); }
+      };
+      conn.onerror = () => finish(gotDelta ? null : new Error('流式连接异常'));
+      conn.onclose = () => finish(null);
+      conn.onopen = () => {
+        try { conn.send(JSON.stringify({ messages })); } catch (e) { finish(e); }
+      };
+    })().catch((e) => finish(e));
   });
 }
 
@@ -875,6 +927,19 @@ const ACTION_LABELS = {
   add_diary: '记入日记',
   add_reminder: '记下待办',
   add_study_task: '记下学习任务',
+  add_anniversary: '记下纪念日',
+  add_ledger: '记入过错记录',
+  update_memory: '更新记忆',
+  update_diary: '更新日记',
+  update_health: '更新身体记录',
+  update_reminder: '更新待办',
+  update_study_task: '更新学习任务',
+  update_anniversary: '更新纪念日',
+  update_worldbook: '更新设定',
+  update_ledger: '更新过错记录',
+  list_home: '翻看家里布局',
+  describe_structure: '了解软件结构',
+  web_search: '联网搜索',
 };
 
 /* 受控落库动作留痕：在聊天流里以一条小字提示，不展开日记/画像的他视角内容 */
@@ -889,6 +954,64 @@ function renderActionTrail(actions) {
   el.textContent = '✓ ' + line;
   list.append(el);
   list.scrollTop = list.scrollHeight;
+}
+
+/* 待同意动作裁决弹窗：本次同意（单次放行）/ 永久同意（落库为直接改）/ 拒绝 */
+function askApproval(action) {
+  return new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    const label = ACTION_LABELS[action.tool] || action.tool;
+    back.innerHTML = `<div class="modal approve-modal">
+      <h3>需要你同意</h3>
+      <p class="modal-sub">他想${label}${action.title ? '：' + escapeHtml(action.title) : ''}。这一项当前要先问过你。</p>
+      <div class="approve-buttons">
+        <button class="ghost" data-decision="reject" type="button">拒绝</button>
+        <button class="ghost" data-decision="once" type="button">本次同意</button>
+        <button class="primary" data-decision="forever" type="button">永久同意</button>
+      </div>
+    </div>`;
+    document.body.append(back);
+    const done = (decision) => { back.remove(); resolve(decision); };
+    back.querySelectorAll('[data-decision]').forEach((b) => {
+      b.addEventListener('click', () => done(b.dataset.decision));
+    });
+    back.addEventListener('click', (e) => { if (e.target === back) done('reject'); });
+  });
+}
+
+async function postApprove(action, decision) {
+  const resp = await backendFetch('/api/approve', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ perm_key: action.perm_key, tool: action.tool, decision, args: action.args || {} }),
+  });
+  if (!resp.ok) {
+    let msg = 'HTTP ' + resp.status;
+    try { const e = await resp.json(); if (e?.error?.message) msg = e.error.message; } catch { /* 忽略 */ }
+    throw new Error(msg);
+  }
+  return resp.json();
+}
+
+/* 处理本轮待同意动作：逐个弹窗裁决；批准后落库并刷新对应视图 */
+async function handlePendingApprovals(actions) {
+  const pending = (actions || []).filter((a) => a && a.pending_approval);
+  for (const action of pending) {
+    const decision = await askApproval(action);
+    if (decision === 'reject') { toast('已拒绝，没有记录'); continue; }
+    try {
+      const res = await postApprove(action, decision);
+      if (res?.ok) {
+        toast(decision === 'forever' ? '已永久同意 ✓' : '已本次同意 ✓');
+        await loadMemlib().catch(() => {});
+      } else {
+        toast('未生效：' + (res?.action?.message || '后端未放行'));
+      }
+    } catch (e) {
+      toast('同意操作失败：' + describeErr(e));
+    }
+  }
 }
 
 async function callModel(settings, userText) {
@@ -1003,7 +1126,7 @@ async function digestMemories(settings, sourceRef) {
   ];
   const raw = await postChat(settings, messages);
   const items = parseDigestJson(raw);
-  if (!items.length) return { added: 0, merged: 0 };
+  if (!items.length) return { added: 0, merged: 0, empty: true };
 
   const existing = (await sql('SELECT * FROM memory_items')).rows;
   let added = 0, merged = 0;
@@ -1033,7 +1156,7 @@ async function digestMemories(settings, sourceRef) {
       added++;
     }
   }
-  return { added, merged };
+  return { added, merged, empty: false };
 }
 
 /* 主动记录：从近期对话识别健康 / 学习 / 待办 / 日记条目，受控归档到对应模块（只写预设表的预设字段） */
@@ -1116,9 +1239,90 @@ async function generateSummary(settings) {
   return { saved: 1 };
 }
 
-/* 经后端代理拉取模型列表（OpenAI 兼容 GET /models），前端不接触密钥 */
-async function fetchModelList() {
-  const resp = await backendFetch('/api/models', { method: 'GET' });
+/* ---------------- 学习报告：日报 / 周报，晚间汇总留档 ---------------- */
+/* 汇总指定周期内的学习任务，成文落库；报告同时沉淀一条长期记忆小结。
+   依据只取任务状态（完成 / 未完成 / 逾期 / 备注），不主观判定「敷衍」。 */
+async function buildStudyReport(kind) {
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const since = kind === '周报' ? new Date(now.getTime() - 6 * 86400000) : new Date(now.setHours(0, 0, 0, 0));
+  const tasks = (await sql('SELECT * FROM study_tasks ORDER BY due_date ASC, id ASC')).rows;
+  const open = tasks.filter((t) => t.status !== '完成');
+  const overdue = tasks.filter((t) => t.status === '逾期' || (t.due_date && t.due_date < today && t.status !== '完成'));
+  const done = tasks.filter((t) => t.status === '完成');
+  const periodLabel = kind === '周报'
+    ? `${since.toISOString().slice(0, 10)} ~ ${today}`
+    : today;
+
+  const taskLines = tasks.map((t) =>
+    `· ${t.title}｜${t.type}｜${t.status}${t.due_date ? '｜截止 ' + t.due_date : ''}${t.note ? '｜备注：' + t.note : ''}`).join('\n');
+
+  let content = '';
+  try {
+    const settings = await getSettings();
+    const sys = '你是陪伴空间的记录助手。根据下面学习任务清单，写一段简短的周期学习小结：先点出完成情况，再列出仍未完成/逾期需要跟进的项；只陈述事实，不批评、不评判敷衍与否，贴合亲近的口吻，两三段以内，不要输出 JSON。';
+    const raw = await postChat(settings, [
+      { role: 'system', content: sys },
+      { role: 'user', content: `周期：${kind}（${periodLabel}）\n任务清单：\n${taskLines || '（暂无任务）'}` },
+    ]);
+    content = String(raw || '').trim();
+  } catch { /* 模型成文失败走模板兜底 */ }
+  if (!content) {
+    content = `本周期共 ${tasks.length} 项学习任务，完成 ${done.length} 项，待跟进 ${open.length} 项（逾期 ${overdue.length} 项）。`
+      + (open.length ? '\n待跟进：\n' + open.map((t) => `· ${t.title}（${t.status}）`).join('\n') : '');
+  }
+
+  const taskRefs = JSON.stringify(tasks.map((t) => ({ id: t.id, title: t.title, status: t.status })));
+  const title = `${kind} · ${periodLabel}`;
+  await sql('INSERT INTO study_reports (period_label, kind, title, content, task_refs) VALUES (?,?,?,?,?)',
+    [periodLabel, kind, title, content, taskRefs]);
+  try {
+    await sql(`INSERT INTO memory_items (kind, title, content, importance, tags, source, status)
+      VALUES ('注意事项', ?, ?, 3, '学习报告', 'study-report', '进行中')`, [title, content]);
+  } catch { /* 记忆沉淀失败不影响报告留档 */ }
+  audit('study_reports', null, 'insert', title);
+  return { title, content, periodLabel };
+}
+
+/* 轮询触发：晚间（21:00 后）当天未生成日报则汇总；周日晚未生成周报则汇总。
+   与主动消息同口径：仅页面开着时触发，页面关闭后无常驻后台进程。 */
+async function pollStudyReport() {
+  try {
+    if (state.sending) return;
+    const settings = await getSettings();
+    if (String(settings.proactive_enabled) !== '1') return;
+    const conn = resolveConn(settings);
+    if (!conn.base || !conn.model) return;
+    const now = new Date();
+    if (now.getHours() < 21) return;
+    const today = now.toISOString().slice(0, 10);
+
+    const todayRep = await sql("SELECT id FROM study_reports WHERE kind='日报' AND period_label=? LIMIT 1", [today]);
+    if (!todayRep.rows.length) {
+      await buildStudyReport('日报');
+      const rep = await sql("SELECT content FROM study_reports WHERE kind='日报' AND period_label=? ORDER BY id DESC LIMIT 1", [today]);
+      if (rep.rows[0]) await insertProactive(`今天的学习小结出来了：\n${rep.rows[0].content}`);
+      return;
+    }
+    if (now.getDay() === 0) {
+      const weekStart = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+      const weekRep = await sql("SELECT id FROM study_reports WHERE kind='周报' AND period_label LIKE ? LIMIT 1", [weekStart + '%']);
+      if (!weekRep.rows.length) {
+        await buildStudyReport('周报');
+        const rep = await sql('SELECT content FROM study_reports WHERE kind=\'周报\' ORDER BY id DESC LIMIT 1');
+        if (rep.rows[0]) await insertProactive(`这周的学习小结：\n${rep.rows[0].content}`);
+      }
+    }
+  } catch { /* 轮询失败不打断使用 */ }
+}
+
+/* 经后端代理拉取模型列表（OpenAI 兼容 /models）；不传 base/key 时用库内当前连接，传了则按临时连接探测 */
+async function fetchModelList(base, key) {
+  const probe = (base || key) ? { base: base || '', key: key || '' } : null;
+  const options = probe
+    ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(probe) }
+    : { method: 'GET' };
+  const resp = await backendFetch('/api/models', options);
   if (!resp.ok) {
     let msg = 'HTTP ' + resp.status;
     try { const e = await resp.json(); if (e.error?.message) msg += '：' + e.error.message; } catch { /* 忽略 */ }
@@ -1247,6 +1451,7 @@ function openForm(key, record) {
 }
 
 $('form-cancel').addEventListener('click', () => $('form-modal').classList.add('hidden'));
+$('mem-close').addEventListener('click', closeMemDetail);
 $('form-save').addEventListener('click', async () => {
   const { key, editId } = formCtx;
   const ok = await saveForm(key, formCtx.record);
@@ -1286,11 +1491,24 @@ function vitalAlert(r) {
   return null;
 }
 
+/* 健康记录是否仍未恢复：恢复 / 归档视为已收口，其余（急性/慢性等）算未恢复 */
+function healthOpen(r) {
+  return (r.status === '归档' || r.status === '恢复') ? 1 : 0;
+}
+
+/* 家规是否处于需留意状态：默认遵守中，待留意 / 已违反算未收口 */
+function ruleOpen(r) {
+  return (r.status === '遵守中' || !r.status) ? 1 : 0;
+}
+
 async function renderList(key, containerId) {
   const mod = MODULES[key];
   await loadModule(key);
   const rows = state.cache[key] || [];
-  const box = $(containerId);
+  /* 第二参既可传已挂载容器的 id，也可直接传内存中的容器元素；
+     后者在面板尚未挂到文档时，getElementById 查不到，需按元素引用取用。 */
+  const box = typeof containerId === 'string' ? $(containerId) : containerId;
+  if (!box) return;
   box.replaceChildren();
   const writable = canWrite(key);
 
@@ -1314,16 +1532,25 @@ async function renderList(key, containerId) {
     imp.className = 'ghost small';
     imp.textContent = '导入';
     imp.addEventListener('click', () => openImportModal({
-      title: '导入世界书',
+      title: '导入故事书',
       hint: '支持 JSON 数组（[{"title","category","content"}]）或纯文本（空行分段，首行为标题）。',
       placeholder: '在此粘贴，或点「从文件选择…」导入 .json / .txt',
-      onImport: async (text) => { const n = await importWorldbookText(text); toast(`已导入 ${n} 条世界书 ✓`); },
+      onImport: async (text) => { const n = await importWorldbookText(text); toast(`已导入 ${n} 条故事书 ✓`); },
     }));
     const exp = document.createElement('button');
     exp.className = 'ghost small';
     exp.textContent = '导出';
     exp.addEventListener('click', exportWorldbook);
     head.append(imp, exp);
+  }
+
+  if (key === 'health') {
+    /* 未恢复的身体记录排在最前，已恢复/归档沉底 */
+    rows.sort((a, b) => healthOpen(a) - healthOpen(b));
+  }
+  if (key === 'rules') {
+    /* 待留意 / 已违反的家规排在最前，遵守中沉底 */
+    rows.sort((a, b) => ruleOpen(a) - ruleOpen(b));
   }
 
   if (!rows.length) {
@@ -1338,12 +1565,22 @@ async function renderList(key, containerId) {
 
   rows.forEach((r) => {
     const card = document.createElement('div');
-    card.className = 'card collapsible';
+    const openHealth = key === 'health' && healthOpen(r) === 0;
+    const openRule = key === 'rules' && ruleOpen(r) === 0;
+    card.className = 'card collapsible' + ((openHealth || openRule) ? ' unresolved' : '');
     const title = r.title || r.event_title || r.name || r.symptom || r.reason || (r.kind ? `${r.kind} ${r.value || ''}` : '') || '未命名';
     const sub = cardSnippet(r, mod);
     let badgeHtml = '';
     if (r.status) {
       badgeHtml = `<span class="badge ${r.status === '归档' || r.status === '恢复' ? 'muted' : ''}">${escapeHtml(r.status)}</span>`;
+    }
+    if (openHealth) {
+      badgeHtml += '<span class="badge warn">● 未恢复 · 需跟进</span>';
+    }
+    if (key === 'rules') {
+      const st = r.status || '遵守中';
+      const cls = st === '已违反' ? 'danger' : st === '待留意' ? 'warn' : 'muted';
+      badgeHtml += `<span class="badge ${cls}">${escapeHtml(st)}</span>`;
     }
     if (key === 'vitals') {
       const alert = vitalAlert(r);
@@ -1382,6 +1619,21 @@ async function renderList(key, containerId) {
         renderView(state.view);
       });
       ops.append(toggle);
+    }
+    if (key === 'rules') {
+      const cycle = { '遵守中': '待留意', '待留意': '已违反', '已违反': '遵守中' };
+      const st = r.status || '遵守中';
+      const nextBtn = document.createElement('button');
+      nextBtn.className = 'ghost small';
+      nextBtn.textContent = '◎ 状态：' + st;
+      nextBtn.title = '循环切换家规履约状态（遵守中 → 待留意 → 已违反）';
+      nextBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await sql("UPDATE core_rules SET status = ?, updated_at = datetime('now','localtime') WHERE id = ?", [cycle[st] || '待留意', r.id]);
+        await loadModule('rules');
+        renderView(state.view);
+      });
+      ops.append(nextBtn);
     }
     if (writable) {
       const edit = document.createElement('button');
@@ -1788,6 +2040,44 @@ async function renderBodyMap() {
   return sec;
 }
 
+/* 学习：任务清单 + 下方学习报告回看区（日报 / 周报） */
+async function renderStudy() {
+  const box = $('view-study');
+  box.replaceChildren();
+  await renderList('study', box);
+
+  const rep = await sql('SELECT * FROM study_reports ORDER BY period_label DESC, id DESC');
+  const sec = document.createElement('section');
+  sec.className = 'panel merge-panel';
+  const head = document.createElement('div');
+  head.className = 'panel-head';
+  head.innerHTML = '<h3>学习报告</h3><span class="badge muted">日报 / 周报 · 晚间汇总留档</span>';
+  sec.append(head);
+  if (!rep.rows.length) {
+    const e = document.createElement('div');
+    e.className = 'empty';
+    e.textContent = '还没有学习报告；晚间会自动汇总当天学习情况，历史日报、周报都在这里回看。';
+    sec.append(e);
+  } else {
+    rep.rows.forEach((r) => {
+      const card = document.createElement('div');
+      card.className = 'card collapsible';
+      card.innerHTML = `
+        <div class="card-head">
+          <span class="card-head-title"><b>${escapeHtml(r.title || r.period_label)}</b><span class="badge ${r.kind === '周报' ? 'accent' : 'muted'}">${escapeHtml(r.kind)}</span></span>
+          <span class="card-detail-toggle">详情 <span class="caret">▾</span></span>
+        </div>
+        <div class="card-detail">
+          <p class="sub">${escapeHtml(r.content)}</p>
+          <small class="time">${fmtTime(r.created_at)}</small>
+        </div>`;
+      card.querySelector('.card-head').addEventListener('click', () => card.classList.toggle('open'));
+      sec.append(card);
+    });
+  }
+  box.append(sec);
+}
+
 /* 身体：症状档案 + 体征数据合并在同一页面，子页签切换；数据库表保持分开 */
 async function renderHealth() {
   const box = $('view-health');
@@ -1876,14 +2166,18 @@ async function renderDiary() {
     const card = document.createElement('div');
     card.className = 'card collapsible diary-card';
     const et = r.entry_type === 'view' ? '他对我的看法' : '他记录的事';
+    const mood = r.mood ? `<span class="badge mood-tag">${escapeHtml(r.mood)}</span>` : '';
     card.innerHTML = `
       <div class="card-head">
-        <span class="card-head-title"><b>${escapeHtml(r.title)}</b><span class="badge ${r.entry_type === 'view' ? 'view-tag' : 'event-tag'}">${et}</span></span>
+        <span class="card-head-title"><b>${escapeHtml(r.title)}</b>${mood}<span class="badge ${r.entry_type === 'view' ? 'view-tag' : 'event-tag'}">${et}</span></span>
         <span class="card-detail-toggle">详情 <span class="caret">▾</span></span>
       </div>
       <div class="card-detail">
-        ${r.content ? `<p class="sub">${escapeHtml(r.content)}</p>` : ''}
-        <small class="time">${r.date || fmtTime(r.created_at)}</small>
+        <div class="diary-meta">
+          <span class="diary-sign">— 他</span>
+          <small class="time">${r.date || fmtTime(r.created_at)}${r.mood ? ' · 心情：' + escapeHtml(r.mood) : ''} · 记下于 ${fmtTime(r.created_at)}</small>
+        </div>
+        ${r.content ? `<p class="diary-body">${escapeHtml(r.content)}</p>` : ''}
         <div class="card-ops"></div>
       </div>`;
     card.querySelector('.card-head').addEventListener('click', () => card.classList.toggle('open'));
@@ -1914,6 +2208,8 @@ async function renderToday() {
   const activeHealth = health.filter((h) => h.status !== '归档' && h.status !== '恢复');
   const openStudy = study.filter((s) => s.status !== '完成');
   const openRemind = remind.filter((r) => Number(r.done) !== 1);
+  const ruleRes = await sql("SELECT * FROM core_rules WHERE status IN ('待留意','已违反') ORDER BY id ASC");
+  const openRules = ruleRes.rows;
 
   const annivRows = [...anniv].sort((a, b) => annivSortKey(a) - annivSortKey(b));
   const annivHtml = annivRows.length ? annivRows.map((a) => {
@@ -1936,12 +2232,18 @@ async function renderToday() {
     return `<div class="row ${due ? 'warn' : ''}"><b>${escapeHtml(r.title)}</b><span class="badge ${due ? 'warn' : ''}">${r.remind_at ? fmtTime(r.remind_at) : '无时间'}</span></div>`;
   }).join('') : '<div class="empty">今天没有待办提醒</div>';
 
+  const ruleHtml = openRules.length ? `<section class="panel rule-alert">
+    <div class="panel-head"><h3>🤝 需留意的家规</h3><span class="badge warn">${openRules.length} 条待跟进</span></div>
+    ${openRules.map((r) => `<div class="row warn"><b>${escapeHtml(r.title)}</b><span class="badge ${r.status === '已违反' ? 'danger' : 'warn'}">${escapeHtml(r.status)}</span></div>`).join('')}
+  </section>` : '';
+
   box.innerHTML = `
     <div class="hero">
       <div class="eyebrow">${greet}</div>
       <h1>欢迎回家</h1>
       <p class="sub">${now.getFullYear()} 年 ${now.getMonth() + 1} 月 ${now.getDate()} 日 · 星期${'日一二三四五六'[now.getDay()]} · 这个家此刻的样子</p>
     </div>
+    ${ruleHtml}
     <div class="bento">
       <section class="panel bento-card fridge"><div class="panel-head"><h3>📌 冰箱贴 · 待办</h3></div>${remindHtml}</section>
       <section class="panel bento-card medcorner"><div class="panel-head"><h3>🩺 私人医疗角</h3></div>${healthHtml}</section>
@@ -2038,12 +2340,12 @@ async function loadActiveScene() {
 
 async function enterScene(scene) {
   state.scene = scene;
-  await renderChat();
+  await renderChat({ forceShell: true });
 }
 
 async function exitScene() {
   state.scene = null;
-  await renderChat();
+  await renderChat({ forceShell: true });
 }
 
 async function createScene(title, premise) {
@@ -2083,19 +2385,59 @@ async function toggleSceneSync() {
   const next = state.scene.sync_memory === 1 ? 0 : 1;
   await sql("UPDATE scenes SET sync_memory=?, updated_at=datetime('now','localtime') WHERE id=?", [next, state.scene.id]);
   state.scene = { ...state.scene, sync_memory: next };
-  await renderChat();
+  await renderChat({ forceShell: true });
 }
 
 async function endScene() {
   if (!state.scene) return;
   await sql("UPDATE scenes SET status='已结束', updated_at=datetime('now','localtime') WHERE id=?", [state.scene.id]);
   state.scene = null;
-  await renderChat();
+  await renderChat({ forceShell: true });
 }
 
-async function renderChat() {
+/* 构造一条聊天记录对应的气泡（他的台词按段落拆多泡），整表渲染与增量追加复用 */
+function createChatBubble(r, mine, myPath, hisName, hisPath) {
+  const frag = document.createDocumentFragment();
+  const kind = r.kind || 'speech';
+  const path = mine ? myPath : hisPath;
+  const att = parseAttachment(r.attachment_ref);
+  const roleLabel = mine ? '我' : (kind === 'action' ? '动作' : '他');
+  const avatarLabel = mine ? '我' : hisName;
+  const split = !mine && kind !== 'action';
+  const parts = split
+    ? String(r.content || '').split(/\n\s*\n|\n/).map((s) => s.trim()).filter(Boolean)
+    : [String(r.content || '').trim()];
+  parts.forEach((part, idx) => {
+    const div = document.createElement('div');
+    div.className = kind === 'action' ? 'bubble his action' : `bubble ${mine ? 'mine' : 'his'}`;
+    const avatarHtml = path
+      ? '<img class="b-avatar" alt="' + (mine ? '我' : '他') + '">'
+      : `<div class="b-avatar placeholder">${escapeHtml(avatarLabel.slice(0, 1))}</div>`;
+    const textHtml = part ? `<div class="b-text">${escapeHtml(part)}</div>` : '';
+    const timeHtml = idx === 0 ? `<small class="time">${fmtTime(r.created_at)}</small>` : '';
+    div.innerHTML = `${avatarHtml}<div class="b-body"><div class="b-role">${roleLabel}</div>${textHtml}${timeHtml}</div>`;
+    if (idx === 0 && att.length) attachMedia(div.querySelector('.b-body'), att);
+    const av = div.querySelector('.b-avatar');
+    if (av && av.tagName === 'IMG' && path) bindImage(av, path);
+    frag.append(div);
+  });
+  return frag;
+}
+
+/* 发送后把自己这条消息增量挂到列表末尾，不整表重绘 */
+function appendUserBubble(text, attRef) {
+  const list = $('chat-list');
+  if (!list) return;
+  const myPath = window._myAvatarPath || '';
+  const row = { role: 'user', kind: 'speech', content: text, attachment_ref: attRef, created_at: new Date().toISOString() };
+  list.append(createChatBubble(row, true, myPath, '', ''));
+  list.scrollTop = list.scrollHeight;
+}
+
+async function renderChat(opts = {}) {
   const box = $('view-chat');
-  box.replaceChildren();
+  const forceShell = !!opts.forceShell;
+  let list = $('chat-list');
 
   let rows;
   if (state.scene) {
@@ -2104,100 +2446,83 @@ async function renderChat() {
     rows = (await sql('SELECT * FROM chat_history ORDER BY created_at ASC, id ASC LIMIT 80')).rows;
   }
 
-  const sceneBar = state.scene ? `
-    <div class="scene-bar">
-      <div class="scene-meta">
-        <b>${escapeHtml(state.scene.title)}</b>
-        <span class="scene-sync ${state.scene.sync_memory === 1 ? 'on' : ''}">${state.scene.sync_memory === 1 ? '记忆已同步日常' : '仅剧情存档'}</span>
-      </div>
-      <div class="scene-ops">
-        <button class="ghost small" id="scene-sync-toggle" type="button">${state.scene.sync_memory === 1 ? '断开同步' : '并入日常记忆'}</button>
-        <button class="ghost small" id="scene-exit" type="button">退出剧情</button>
-        <button class="ghost small danger" id="scene-end" type="button">结束场次</button>
-      </div>
-    </div>` : '';
+  if (!list || forceShell) {
+    /* 骨架：输入框、附件托盘/面板、场景条、纪念日丝带；仅首次或场景切换时重建，避免每次收发消息整树刷新 */
+    const sceneBar = state.scene ? `
+      <div class="scene-bar">
+        <div class="scene-meta">
+          <b>${escapeHtml(state.scene.title)}</b>
+          <span class="scene-sync ${state.scene.sync_memory === 1 ? 'on' : ''}">${state.scene.sync_memory === 1 ? '记忆已同步日常' : '仅剧情存档'}</span>
+        </div>
+        <div class="scene-ops">
+          <button class="ghost small" id="scene-sync-toggle" type="button">${state.scene.sync_memory === 1 ? '断开同步' : '并入日常记忆'}</button>
+          <button class="ghost small" id="scene-exit" type="button">退出剧情</button>
+          <button class="ghost small danger" id="scene-end" type="button">结束场次</button>
+        </div>
+      </div>` : '';
 
-  /* 临近纪念日装饰：今天或 3 天内的日子，聊天页顶部飘一条小丝带 */
-  const annivRows = (await sql('SELECT * FROM anniversaries')).rows;
-  const soonAnniv = annivRows
-    .map((a) => ({ a, dl: daysLeft(a.date, a.repeat) }))
-    .filter((x) => x.dl >= 0 && x.dl <= 3)
-    .sort((x, y) => x.dl - y.dl);
-  const ribbon = soonAnniv.length ? `<div class="anniv-ribbon">${soonAnniv.map(({ a, dl }) =>
-    `<span class="ribbon-item">♡ ${escapeHtml(a.name)} · ${dl === 0 ? '就是今天' : `还有 ${dl} 天`}</span>`).join('')}</div>` : '';
+    const annivRows = (await sql('SELECT * FROM anniversaries')).rows;
+    const soonAnniv = annivRows
+      .map((a) => ({ a, dl: daysLeft(a.date, a.repeat) }))
+      .filter((x) => x.dl >= 0 && x.dl <= 3)
+      .sort((x, y) => x.dl - y.dl);
+    const ribbon = soonAnniv.length ? `<div class="anniv-ribbon">${soonAnniv.map(({ a, dl }) =>
+      `<span class="ribbon-item">♡ ${escapeHtml(a.name)} · ${dl === 0 ? '就是今天' : `还有 ${dl} 天`}</span>`).join('')}</div>` : '';
 
-  box.innerHTML = `
-    <section class="panel chat-panel">
-      ${ribbon}
-      ${sceneBar}
-      <div class="chat-list" id="chat-list"></div>
-      <div class="attach-tray hidden" id="attach-tray"></div>
-      <div class="attach-panel hidden" id="attach-panel"></div>
-      <div class="chat-input">
-        <button class="ghost small attach-btn" id="chat-attach" type="button" title="附件 / 剧情">＋</button>
-        <input id="chat-input" name="chat-input" autocomplete="off" placeholder="在沙发上跟他说点什么…" maxlength="2000">
-        <button class="primary" id="chat-send">发送</button>
-      </div>
-    </section>`;
+    box.replaceChildren();
+    box.innerHTML = `
+      <section class="panel chat-panel">
+        ${ribbon}
+        ${sceneBar}
+        <div class="chat-list" id="chat-list"></div>
+        <div class="attach-tray hidden" id="attach-tray"></div>
+        <div class="attach-panel hidden" id="attach-panel"></div>
+        <div class="chat-input">
+          <button class="ghost small attach-btn" id="chat-attach" type="button" title="附件 / 剧情">＋</button>
+          <input id="chat-input" name="chat-input" autocomplete="off" placeholder="在沙发上跟他说点什么…" maxlength="2000">
+          <button class="primary" id="chat-send">发送</button>
+        </div>
+      </section>`;
+    list = $('chat-list');
+
+    const shellSettings = await getSettings();
+    const panelEl = box.querySelector('.chat-panel');
+    if (panelEl) {
+      panelEl.dataset.bg = shellSettings.chat_bg || 'default';
+      panelEl.dataset.bubble = shellSettings.bubble_style || 'default';
+    }
+    /* 自定义背景图：授权 URL 铺到聊天气泡区，叠一层遮罩保证文字可读 */
+    if (shellSettings.bg_image_path) {
+      panelEl?.classList.add('has-bg-image');
+      const listEl = box.querySelector('.chat-list');
+      try {
+        const url = await fileUrl(shellSettings.bg_image_path);
+        if (url && listEl) listEl.style.backgroundImage = `url("${url}")`;
+      } catch { /* 背景图加载失败回退预设 */ }
+    }
+
+    $('chat-send').addEventListener('click', sendChat);
+    $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
+    $('chat-attach').addEventListener('click', openAttachMenu);
+    const syncBtn = $('scene-sync-toggle');
+    if (syncBtn) syncBtn.addEventListener('click', toggleSceneSync);
+    const exitBtn = $('scene-exit');
+    if (exitBtn) exitBtn.addEventListener('click', exitScene);
+    const endBtn = $('scene-end');
+    if (endBtn) endBtn.addEventListener('click', endScene);
+  }
 
   const chatSettings = await getSettings();
-  const panelEl = box.querySelector('.chat-panel');
-  if (panelEl) {
-    panelEl.dataset.bg = chatSettings.chat_bg || 'default';
-    panelEl.dataset.bubble = chatSettings.bubble_style || 'default';
-  }
-  /* 自定义背景图：授权 URL 铺到聊天气泡区，叠一层遮罩保证文字可读 */
-  if (chatSettings.bg_image_path) {
-    panelEl?.classList.add('has-bg-image');
-    const listEl = box.querySelector('.chat-list');
-    try {
-      const url = await fileUrl(chatSettings.bg_image_path);
-      if (url && listEl) listEl.style.backgroundImage = `url("${url}")`;
-    } catch { /* 背景图加载失败回退预设 */ }
-  }
-  const list = $('chat-list');
   const hisName = (chatSettings.character_name || '他').trim();
   const hisPath = window._hisAvatarPath || '';
   const myPath = window._myAvatarPath || '';
+  list.replaceChildren();
   rows.forEach((r) => {
     const mine = r.role === 'user';
-    const kind = r.kind || 'speech';
-    const path = mine ? myPath : hisPath;
-    const att = parseAttachment(r.attachment_ref);
-    const roleLabel = mine ? '我' : (kind === 'action' ? '动作' : '他');
-    const avatarLabel = mine ? '我' : hisName;
-    /* 他的台词按段落 / 换行拆成多条独立气泡；我的消息与动作描写保持整段一泡 */
-    const split = !mine && kind !== 'action';
-    const parts = split
-      ? String(r.content || '').split(/\n\s*\n|\n/).map((s) => s.trim()).filter(Boolean)
-      : [String(r.content || '').trim()];
-    parts.forEach((part, idx) => {
-      const div = document.createElement('div');
-      div.className = kind === 'action' ? 'bubble his action' : `bubble ${mine ? 'mine' : 'his'}`;
-      const avatarHtml = path
-        ? '<img class="b-avatar" alt="' + (mine ? '我' : '他') + '">'
-        : `<div class="b-avatar placeholder">${escapeHtml(avatarLabel.slice(0, 1))}</div>`;
-      const textHtml = part ? `<div class="b-text">${escapeHtml(part)}</div>` : '';
-      const timeHtml = idx === 0 ? `<small class="time">${fmtTime(r.created_at)}</small>` : '';
-      div.innerHTML = `${avatarHtml}<div class="b-body"><div class="b-role">${roleLabel}</div>${textHtml}${timeHtml}</div>`;
-      if (idx === 0 && att.length) attachMedia(div.querySelector('.b-body'), att);
-      const av = div.querySelector('.b-avatar');
-      if (av && av.tagName === 'IMG' && path) bindImage(av, path);
-      list.append(div);
-    });
+    list.append(createChatBubble(r, mine, myPath, hisName, hisPath));
   });
   list.scrollTop = list.scrollHeight;
-
-  $('chat-send').addEventListener('click', sendChat);
-  $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
-  $('chat-attach').addEventListener('click', openAttachMenu);
   renderAttachTray();
-  const syncBtn = $('scene-sync-toggle');
-  if (syncBtn) syncBtn.addEventListener('click', toggleSceneSync);
-  const exitBtn = $('scene-exit');
-  if (exitBtn) exitBtn.addEventListener('click', exitScene);
-  const endBtn = $('scene-end');
-  if (endBtn) endBtn.addEventListener('click', endScene);
 }
 
 function kindOfFile(file) {
@@ -2213,14 +2538,13 @@ function closeAttachPanel() {
 }
 
 function openAttachMenu() {
-  if (state.sending) return;
   const panel = $('attach-panel');
   if (!panel) return;
   if (!panel.classList.contains('hidden')) { closeAttachPanel(); return; }
-  panel.innerHTML = `<div class="attach-grid">
-    <button class="panel-item" data-act="media" type="button"><span class="attach-icon">📷</span><span>照片 / 视频</span></button>
-    <button class="panel-item" data-act="file" type="button"><span class="attach-icon">📄</span><span>发送文件</span></button>
-    <button class="panel-item" data-act="scene" type="button"><span class="attach-icon">🎭</span><span>${state.scene ? '退出剧情' : '剧情模式'}</span></button>
+  panel.innerHTML = `<div class="attach-grid wechat-grid">
+    <button class="panel-item" data-act="media" type="button"><span class="attach-icon">📷</span><span class="attach-label">相册 / 拍摄</span></button>
+    <button class="panel-item" data-act="file" type="button"><span class="attach-icon">📄</span><span class="attach-label">发送文件</span></button>
+    <button class="panel-item" data-act="scene" type="button"><span class="attach-icon">🎭</span><span class="attach-label">${state.scene ? '退出剧情' : '剧情模式'}</span></button>
   </div>`;
   panel.classList.remove('hidden');
   panel.querySelectorAll('[data-act]').forEach((btn) => {
@@ -2325,7 +2649,7 @@ async function sendChat() {
   } else {
     await sql('INSERT INTO chat_history (role, content, attachment_ref) VALUES (?,?,?)', ['user', text, attRef]);
   }
-  await renderChat();
+  appendUserBubble(text, attRef);
 
   const list = $('chat-list');
   const loading = document.createElement('div');
@@ -2382,7 +2706,8 @@ async function sendChat() {
   /* 自动沉淀：攒够 digest_every 轮后异步整理一次记忆，不打断聊天；剧情未并入日常记忆时不参与沉淀 */
   try {
     if (!inScene || syncMem) {
-      const every = Number(settings.digest_every);
+      const everyRaw = Number(settings.digest_every);
+      const every = Number.isFinite(everyRaw) && settings.digest_every !== '' ? everyRaw : 6;
     if (every > 0) {
       const prev = Number((await getSettings()).pending_digest) || 0;
       if (prev + 1 >= every) {
@@ -2400,7 +2725,11 @@ async function sendChat() {
   } catch { /* 沉淀失败不打断聊天 */ }
 
   state.sending = false;
+  input.value = '';
+  input.disabled = false;
+  sendBtn.disabled = false;
   await renderChat();
+  await handlePendingApprovals(actions);
   renderActionTrail(actions);
   if (proposal && !state.scene) {
     setTimeout(() => openNewSceneModal({ fromAgent: true, title: proposal.title, premise: proposal.premise }), 200);
@@ -2649,6 +2978,39 @@ function renderActivityChart(rows) {
   return sec;
 }
 
+async function openMemDetail(r) {
+  const settings0 = await getSettings();
+  const hisName = (settings0.character_name || '他').trim();
+  const body = $('mem-detail-body');
+  const color = KIND_COLORS[r.kind] || 'var(--sub)';
+  const tags = (r.tags || '').split(/[,，]/).map((t) => t.trim()).filter(Boolean);
+  const tagHtml = [
+    r.kind ? `<span class="badge kind" style="color:${color};border-color:${color}">${escapeHtml(r.kind)}</span>` : '',
+    r.emotion_tag ? `<span class="badge warn">${escapeHtml(r.emotion_tag)}</span>` : '',
+    r.pain_tag ? `<span class="badge danger">${escapeHtml(r.pain_tag)}</span>` : '',
+    ...tags.map((t) => `<span class="tag mini">${escapeHtml(t)}</span>`),
+  ].join('');
+  const meta = [r.date || fmtTime(r.created_at)];
+  if (Number(r.pinned) === 1) meta.push('珍藏');
+  if (r.updated_at && r.created_at && r.updated_at !== r.created_at) meta.push('你已修改');
+  body.innerHTML = `
+    <div class="mem-detail-tags">${tagHtml}</div>
+    <h3 class="mem-detail-title">${escapeHtml(r.title)}</h3>
+    <div class="mem-detail-sign"><span class="b-avatar placeholder">${escapeHtml(hisName.slice(0, 1))}</span><span>${escapeHtml(hisName)} 的记忆</span></div>
+    ${r.content ? `<p class="mem-detail-text">${escapeHtml(r.content)}</p>` : '<p class="sub">（没有留下详情）</p>'}
+    <div class="mem-detail-meta">${meta.map(escapeHtml).join(' · ')}</div>
+    <div class="mem-detail-ops">
+      <button class="ghost" id="mem-detail-back" type="button">‹ 返回</button>
+      <button class="primary" id="mem-detail-edit" type="button">修改这枚记忆</button>
+      <button class="ghost danger" id="mem-detail-del" type="button">删除</button>
+    </div>`;
+  $('mem-modal').classList.remove('hidden');
+  $('mem-detail-back').onclick = closeMemDetail;
+  $('mem-detail-edit').onclick = () => { closeMemDetail(); openForm('memlib', r); };
+  $('mem-detail-del').onclick = () => { closeMemDetail(); deleteRecord('memlib', r); };
+}
+function closeMemDetail() { const m = $('mem-modal'); if (m) m.classList.add('hidden'); }
+
 function memCard(r, writable) {
   const card = document.createElement('div');
   card.className = 'card mem-card clickable';
@@ -2698,7 +3060,7 @@ function memCard(r, writable) {
     del.addEventListener('click', (e) => { e.stopPropagation(); deleteRecord('memlib', r); });
     ops.append(edit, pin, arch, del);
   }
-  card.addEventListener('click', () => openForm('memlib', r));
+  card.addEventListener('click', () => openMemDetail(r));
   return card;
 }
 
@@ -2709,7 +3071,8 @@ async function onManualDigest() {
   try {
     const r = await digestMemories(settings);
     await digestActions(settings);
-    toast(`整理完成：新增 ${r.added} 条 · 合并 ${r.merged} 条`);
+    if (r.empty && !r.added && !r.merged) toast('本轮对话没提炼出可长期记住的内容');
+    else toast(`整理完成：新增 ${r.added} 条 · 合并 ${r.merged} 条`);
     renderMemory();
   } catch (e) { toast('整理失败：' + describeErr(e)); }
 }
@@ -2750,122 +3113,152 @@ async function renderMemory() {
   const box = $('view-memory');
   box.replaceChildren();
 
-  const tabs = document.createElement('div');
-  tabs.className = 'seg';
-  tabs.innerHTML = `<button data-memtab="lib" class="${state.memTab === 'lib' ? 'active' : ''}">记忆库</button>
-    <button data-memtab="timeline" class="${state.memTab === 'timeline' ? 'active' : ''}">时间轴</button>`;
-  box.append(tabs);
-  tabs.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { state.memTab = b.dataset.memtab; renderMemory(); }));
-
-  if (state.memTab === 'timeline') { renderList('memory', 'view-memory'); return; }
-
-  const rows = await loadMemlib();
+  const allRows = await loadMemlib();
   const writable = canWrite('memlib');
+  const settings0 = await getSettings();
+  const hisName = (settings0.character_name || 'tony').trim();
+  const hisPath = settings0.avatar_path || window._hisAvatarPath || '';
 
-  const weekAgo = Date.now() - 7 * 86400000;
-  const pinned = rows.filter((r) => Number(r.pinned) === 1);
-  const important = rows.filter((r) => (Number(r.importance) || 3) >= 4);
-  const weekNew = rows.filter((r) => new Date(r.created_at).getTime() >= weekAgo);
-  const tagMap = {};
-  rows.forEach((r) => (r.tags || '').split(/[,，]/).map((t) => t.trim()).filter(Boolean).forEach((t) => { tagMap[t] = (tagMap[t] || 0) + 1; }));
-  const topTags = Object.entries(tagMap).sort((a, b) => b[1] - a[1]).slice(0, 12);
+  const hero = document.createElement('section');
+  hero.className = 'panel memory-hero';
+  hero.innerHTML = `<div class="memory-hero-kicker">A CONSTELLATION OF US</div>
+    <h2>被记住的你</h2>
+    <p class="sub">${escapeHtml(hisName)} 眼中的珍贵片段 · ${allRows.length} 枚</p>`;
+  box.append(hero);
 
-  const stats = document.createElement('section');
-  stats.className = 'panel memory-stats';
-  stats.innerHTML = `<div class="stat-grid">
-      <div class="stat"><b>${rows.length}</b><span>全部记忆</span></div>
-      <div class="stat"><b>${pinned.length}</b><span>置顶</span></div>
-      <div class="stat"><b>${important.length}</b><span>高重要</span></div>
-      <div class="stat"><b>${weekNew.length}</b><span>近 7 天</span></div>
-    </div>
-    ${topTags.length ? `<div class="tag-cloud">${topTags.map(([t, c]) => `<span class="tag">${escapeHtml(t)}<i>${c}</i></span>`).join('')}</div>` : ''}`;
-  box.append(stats);
+  /* 搜索 + 分类筛选 */
+  const filterBar = document.createElement('div');
+  filterBar.className = 'mem-filter-bar';
+  const search = document.createElement('input');
+  search.className = 'mem-search';
+  search.type = 'search';
+  search.placeholder = '搜标题、内容或标签…';
+  search.value = state.memQuery;
+  search.addEventListener('input', () => { state.memQuery = search.value.trim(); state.memPage = 1; renderMemory(); });
+  const chips = document.createElement('div');
+  chips.className = 'mem-chips';
+  ['全部', ...Object.keys(KIND_COLORS)].forEach((k) => {
+    const c = document.createElement('button');
+    c.type = 'button';
+    c.className = 'mem-chip' + (state.memKind === k ? ' active' : '');
+    c.textContent = k;
+    c.addEventListener('click', () => { state.memKind = k; state.memPage = 1; renderMemory(); });
+    chips.append(c);
+  });
+  filterBar.append(search, chips);
+  box.append(filterBar);
 
-  const tools = document.createElement('div');
-  tools.className = 'list-head memory-tools';
-  const digestBtn = document.createElement('button');
-  digestBtn.className = 'ghost small'; digestBtn.textContent = '整理记忆（从对话抽取）';
-  digestBtn.addEventListener('click', onManualDigest);
-  const summaryBtn = document.createElement('button');
-  summaryBtn.className = 'ghost small'; summaryBtn.textContent = '生成阶段小结';
-  summaryBtn.addEventListener('click', onManualSummary);
-  tools.append(digestBtn, summaryBtn);
   if (writable) {
+    const tools = document.createElement('div');
+    tools.className = 'list-head memory-tools';
     const add = document.createElement('button');
     add.className = 'primary small'; add.textContent = '＋ 新增记忆';
     add.addEventListener('click', () => openForm('memlib', null));
-    tools.append(add);
-  }
-  box.append(tools);
-
-  box.append(renderProfilePanel(rows, writable));
-  box.append(renderActivityChart(rows));
-
-  /* 3D 记忆空间（原型）：三维节点 + 共享标签连线，可旋转缩放，点节点定位下方卡片 */
-  if (state._mem3d) { state._mem3d.dispose(); state._mem3d = null; }
-  const mem3dItems = rows.filter((r) => r.status !== '已归档').slice(0, 36);
-  if (mem3dItems.length) {
-    const m3panel = document.createElement('section');
-    m3panel.className = 'panel mem3d-panel';
-    m3panel.innerHTML = '<div class="panel-head"><h3>记忆空间 · 3D</h3><span class="badge muted">拖动旋转 · 滚轮缩放 · 点节点定位记忆</span></div>';
-    const m3box = document.createElement('div');
-    m3box.className = 'mem3d-canvas';
-    m3panel.append(m3box);
-    box.append(m3panel);
-    state._mem3d = mountMem3D(m3box, mem3dItems, {
-      onPick: (id) => {
-        const el = $('mem-' + id);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.classList.add('flash');
-          setTimeout(() => el.classList.remove('flash'), 1600);
-        }
-      },
-    });
+    const digest = document.createElement('button');
+    digest.className = 'ghost small'; digest.textContent = '⟳ 整理近期对话';
+    digest.addEventListener('click', onManualDigest);
+    const summary = document.createElement('button');
+    summary.className = 'ghost small'; summary.textContent = '✎ 生成阶段小结';
+    summary.addEventListener('click', onManualSummary);
+    tools.append(add, digest, summary);
+    box.append(tools);
   }
 
-  box.append(buildGraph(rows));
-  box.append(await renderSummaries());
+  const q = state.memQuery.toLowerCase();
+  const rows = allRows.filter((r) => {
+    if (state.memKind !== '全部' && r.kind !== state.memKind) return false;
+    if (!q) return true;
+    const hay = [r.title, r.content, r.tags, r.emotion_tag, r.pain_tag].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(q);
+  });
 
-  const PAGE_SIZE = 8;
-  const statusOrder = { '进行中': 0, '已平账': 1, '已归档': 2 };
-  const sorted = [...rows].sort((a, b) =>
-    (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9) ||
-    Number(b.pinned) - Number(a.pinned));
-  const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
-  if (state.memPage > totalPages) state.memPage = totalPages;
-  if (state.memPage < 1) state.memPage = 1;
-  const pageRows = sorted.slice((state.memPage - 1) * PAGE_SIZE, state.memPage * PAGE_SIZE);
-
-  if (pageRows.length) {
-    const sec = document.createElement('section');
-    sec.className = 'panel';
-    sec.innerHTML = `<div class="panel-head"><h3>全部记忆</h3><span class="badge">${rows.length} 条 · 第 ${state.memPage}/${totalPages} 页</span></div>`;
-    pageRows.forEach((r) => sec.append(memCard(r, writable)));
-    box.append(sec);
-
-    if (totalPages > 1) {
-      const pager = document.createElement('div');
-      pager.className = 'pager';
-      const prev = document.createElement('button');
-      prev.className = 'ghost small'; prev.textContent = '‹ 上一页';
-      prev.disabled = state.memPage <= 1;
-      prev.addEventListener('click', () => { state.memPage--; renderMemory(); });
-      const info = document.createElement('span');
-      info.className = 'pager-info'; info.textContent = `${state.memPage} / ${totalPages}`;
-      const next = document.createElement('button');
-      next.className = 'ghost small'; next.textContent = '下一页 ›';
-      next.disabled = state.memPage >= totalPages;
-      next.addEventListener('click', () => { state.memPage++; renderMemory(); });
-      pager.append(prev, info, next);
-      box.append(pager);
-    }
-  }
   if (!rows.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.textContent = '还没有记忆。聊过的内容会自动沉淀到这里，也可以手动新增第一条。';
+    empty.textContent = allRows.length ? '没有匹配的记忆，换个分类或关键词试试。' : '还没有记忆。聊过的内容会自动沉淀到这里，也可以手动新增第一条。';
     box.append(empty);
+    return;
+  }
+
+  const PAGE_SIZE = 12;
+  const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  if (state.memPage > totalPages) state.memPage = totalPages;
+  if (state.memPage < 1) state.memPage = 1;
+  const pageRows = rows.slice((state.memPage - 1) * PAGE_SIZE, state.memPage * PAGE_SIZE);
+
+  const stage = document.createElement('div');
+  stage.className = 'mem-orbit';
+
+  const center = document.createElement('div');
+  center.className = 'orbit-center';
+  center.innerHTML = hisPath
+    ? '<img class="orbit-center-img" alt="' + escapeHtml(hisName) + '">'
+    : `<div class="orbit-center-placeholder">${escapeHtml(hisName.slice(0, 1))}</div>`;
+  if (hisPath) {
+    const img = center.querySelector('.orbit-center-img');
+    if (img) bindImage(img, hisPath);
+  }
+  const centerName = document.createElement('div');
+  centerName.className = 'orbit-center-name';
+  centerName.textContent = hisName;
+  center.append(centerName);
+  stage.append(center);
+
+  const denom = pageRows.length;
+  pageRows.forEach((r, i) => {
+    const angle = (i / denom) * 2 * Math.PI - Math.PI / 2;
+    const x = 50 + 37.5 * Math.cos(angle);
+    const y = 50 + 37.5 * Math.sin(angle);
+    const color = KIND_COLORS[r.kind] || 'var(--sub)';
+    const dot = document.createElement('button');
+    dot.type = 'button';
+    dot.className = 'orbit-dot';
+    dot.style.left = x + '%';
+    dot.style.top = y + '%';
+    dot.style.setProperty('--dot-color', color);
+    dot.title = r.title || '';
+    dot.innerHTML = `<span class="orbit-dot-label">${escapeHtml((r.title || '').slice(0, 2))}</span>`;
+    dot.addEventListener('click', () => openMemDetail(r));
+    stage.append(dot);
+  });
+  box.append(stage);
+
+  /* 紧凑列表：完整标题逐条可见，便于查找、核对与管理 */
+  const list = document.createElement('div');
+  list.className = 'mem-manage-list';
+  pageRows.forEach((r) => {
+    const color = KIND_COLORS[r.kind] || 'var(--sub)';
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'mem-manage-item';
+    const meta = [r.kind, r.emotion_tag, r.pain_tag].filter(Boolean).join(' · ');
+    const date = r.created_at ? ' · ' + fmtTime(r.created_at) : '';
+    item.innerHTML = `
+      <span class="mem-dot" style="--dot-color:${color}"></span>
+      <span class="mem-manage-main">
+        <span class="mem-manage-title">${escapeHtml(r.title || '（无标题）')}</span>
+        <span class="mem-manage-meta">${escapeHtml(meta)}${date}</span>
+      </span>`;
+    item.addEventListener('click', () => openMemDetail(r));
+    list.append(item);
+  });
+  box.append(list);
+
+  if (totalPages > 1) {
+    const pager = document.createElement('div');
+    pager.className = 'pager';
+    const prev = document.createElement('button');
+    prev.className = 'ghost small'; prev.textContent = '‹ 上一页';
+    prev.disabled = state.memPage <= 1;
+    prev.addEventListener('click', () => { state.memPage--; renderMemory(); });
+    const info = document.createElement('span');
+    info.className = 'pager-info'; info.textContent = `${state.memPage} / ${totalPages}`;
+    const next = document.createElement('button');
+    next.className = 'ghost small'; next.textContent = '下一页 ›';
+    next.disabled = state.memPage >= totalPages;
+    next.addEventListener('click', () => { state.memPage++; renderMemory(); });
+    pager.append(prev, info, next);
+    box.append(pager);
   }
 }
 
@@ -2978,6 +3371,232 @@ function renderPermPanel(container, perm) {
   });
 }
 
+/* ---------------- 连接与模型：三级档案界面 ---------------- */
+async function updateProfile(name, mut) {
+  const prev = await getSettings();
+  const profiles = readProfiles(prev);
+  const idx = profiles.findIndex((x) => x.name === name);
+  if (idx < 0) return;
+  profiles[idx] = mut(profiles[idx]);
+  await saveSettings({ api_profiles: JSON.stringify(profiles) });
+}
+
+async function renderConnPanel(pane, s) {
+  const profiles = readProfiles(s);
+  const active = s.active_profile || '';
+  const backToList = () => { state.connView = 'list'; state.connProfile = null; renderSettings(); };
+
+  /* 三级 · 档案列表：只展示档案名，不展开详情 */
+  if (state.connView === 'list') {
+    const head = document.createElement('div');
+    head.className = 'conn-subhead';
+    head.innerHTML = '<h4>连接档案</h4><span class="sub">选一个档案查看已拉取的模型，或新建一条中转站连接</span>';
+    pane.append(head);
+
+    if (!profiles.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '还没有保存的连接档案。点下方「新建连接」填中转站地址、密钥并拉取模型。';
+      pane.append(empty);
+    } else {
+      const list = document.createElement('div');
+      list.className = 'conn-profile-list';
+      profiles.forEach((p) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'conn-profile-row' + (p.name === active ? ' active' : '');
+        const models = profileModels(p);
+        row.innerHTML = `<span class="conn-profile-name">${escapeHtml(p.name)}</span>
+          <span class="conn-profile-meta">${models.length ? models.length + ' 个模型' : '未拉取模型'}${p.name === active ? ' · 使用中' : ''}</span>
+          <span class="conn-profile-arrow">›</span>`;
+        row.addEventListener('click', () => { state.connProfile = p.name; state.connView = 'profile'; renderSettings(); });
+        list.append(row);
+      });
+      pane.append(list);
+    }
+
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.className = 'primary small conn-new-btn';
+    newBtn.textContent = '＋ 新建连接 / 拉取新模型';
+    newBtn.addEventListener('click', () => { state.connView = 'new'; renderSettings(); });
+    pane.append(newBtn);
+    return;
+  }
+
+  /* 三级 · 档案详情：选择该档案当前使用的模型 */
+  if (state.connView === 'profile') {
+    const p = profiles.find((x) => x.name === state.connProfile);
+    if (!p) { backToList(); return; }
+    const models = profileModels(p);
+
+    const back = document.createElement('button');
+    back.type = 'button'; back.className = 'ghost small conn-back';
+    back.textContent = '‹ 返回档案列表';
+    back.addEventListener('click', backToList);
+    pane.append(back);
+
+    const title = document.createElement('div');
+    title.className = 'conn-detail-title';
+    title.innerHTML = `<h4>${escapeHtml(p.name)}</h4>${p.name === active ? '<span class="badge accent">使用中</span>' : ''}`;
+    pane.append(title);
+
+    const modelSec = document.createElement('div');
+    modelSec.className = 'form-row conn-model-sec';
+    modelSec.innerHTML = '<label>使用的模型（从已拉取的模型里选一个当前对话用）</label>';
+    const modelList = document.createElement('div');
+    modelList.className = 'conn-model-list';
+
+    if (!models.length) {
+      const hint = document.createElement('p'); hint.className = 'sub'; hint.textContent = '这个档案还没有拉取模型，点下方「拉取模型」从中转站获取。';
+      modelList.append(hint);
+    } else {
+      models.forEach((m) => {
+        const item = document.createElement('label');
+        item.className = 'conn-model-item' + (m === p.model ? ' checked' : '');
+        item.innerHTML = `<input type="radio" name="conn-model" ${m === p.model ? 'checked' : ''}> <span>${escapeHtml(m)}</span>`;
+        item.querySelector('input').addEventListener('change', async () => {
+          await updateProfile(p.name, (cur) => ({ ...cur, model: m }));
+          renderSettings();
+        });
+        modelList.append(item);
+      });
+    }
+    modelSec.append(modelList);
+    pane.append(modelSec);
+
+    const fetchBtn = document.createElement('button');
+    fetchBtn.type = 'button'; fetchBtn.className = 'ghost small';
+    fetchBtn.textContent = '拉取模型';
+    fetchBtn.addEventListener('click', async () => {
+      fetchBtn.disabled = true; fetchBtn.textContent = '拉取中…';
+      try {
+        const list = await fetchModelList(p.base, p.key);
+        const merged = [...new Set([...models, ...list])];
+        await updateProfile(p.name, (cur) => ({ ...cur, models: merged, model: cur.model || merged[0] || '' }));
+        toast(`已拉取 ${list.length} 个模型 ✓`);
+        renderSettings();
+      } catch (e) {
+        toast('拉取失败：' + describeErr(e));
+        fetchBtn.disabled = false; fetchBtn.textContent = '拉取模型';
+      }
+    });
+    pane.append(fetchBtn);
+
+    const adv = document.createElement('details');
+    adv.className = 'conn-advanced';
+    adv.innerHTML = '<summary>中转站地址与密钥</summary>';
+    adv.innerHTML += `<div class="form-row"><label>地址</label><input type="text" id="prof-base" value="${escapeHtml(p.base || '')}"></div>
+      <div class="form-row"><label>密钥</label><input type="password" id="prof-key" value="${escapeHtml(p.key || '')}"></div>`;
+    const saveConn = document.createElement('button');
+    saveConn.type = 'button'; saveConn.className = 'ghost small';
+    saveConn.textContent = '保存地址 / 密钥';
+    saveConn.addEventListener('click', async () => {
+      const base = adv.querySelector('#prof-base').value.trim();
+      const key = adv.querySelector('#prof-key').value.trim();
+      await updateProfile(p.name, (cur) => ({ ...cur, base, key }));
+      toast('连接信息已保存 ✓'); renderSettings();
+    });
+    adv.append(saveConn);
+    pane.append(adv);
+
+    const ops = document.createElement('div');
+    ops.className = 'actions';
+    const useBtn = document.createElement('button');
+    useBtn.type = 'button'; useBtn.className = 'ghost small';
+    useBtn.textContent = p.name === active ? '当前使用中' : '设为当前使用';
+    useBtn.disabled = p.name === active;
+    useBtn.addEventListener('click', async () => { await saveSettings({ active_profile: p.name }); await renderChat(); renderSettings(); });
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button'; delBtn.className = 'ghost small danger';
+    delBtn.textContent = '删除档案';
+    delBtn.addEventListener('click', async () => {
+      const ok = await confirmDialog(`确定删除档案「${p.name}」吗？仅删除保存的配置，不影响聊天记录。`, '删除档案');
+      if (!ok) return;
+      const rest = readProfiles(await getSettings()).filter((x) => x.name !== p.name);
+      await saveSettings({ api_profiles: JSON.stringify(rest), active_profile: active === p.name ? '' : active });
+      toast('档案已删除'); renderSettings();
+    });
+    ops.append(useBtn, delBtn);
+    pane.append(ops);
+    return;
+  }
+
+  /* 三级 · 新建连接：填地址密钥，拉取模型并多选保存 */
+  if (state.connView === 'new') {
+    const back = document.createElement('button');
+    back.type = 'button'; back.className = 'ghost small conn-back';
+    back.textContent = '‹ 取消，返回档案列表';
+    back.addEventListener('click', backToList);
+    pane.append(back);
+
+    const nameRow = document.createElement('div');
+    nameRow.className = 'form-row';
+    nameRow.innerHTML = '<label>档案名称</label><input type="text" id="new-name" placeholder="如：摇光主站、备用中转 A">';
+    const baseRow = document.createElement('div');
+    baseRow.className = 'form-row';
+    baseRow.innerHTML = '<label>API 地址（OpenAI 兼容）</label><input type="text" id="new-base" placeholder="https://api.openai.com/v1">';
+    const keyRow = document.createElement('div');
+    keyRow.className = 'form-row';
+    keyRow.innerHTML = '<label>API 密钥</label><input type="password" id="new-key" autocomplete="new-password">';
+    pane.append(nameRow, baseRow, keyRow);
+
+    const fetchBtn = document.createElement('button');
+    fetchBtn.type = 'button'; fetchBtn.className = 'ghost small';
+    fetchBtn.textContent = '拉取模型';
+    const modelBox = document.createElement('div');
+    modelBox.className = 'conn-model-list conn-new-models';
+    let picked = [];
+
+    fetchBtn.addEventListener('click', async () => {
+      const base = $('#new-base').value.trim();
+      const key = $('#new-key').value.trim();
+      if (!base || !key) { toast('请先填地址和密钥再拉取模型'); return; }
+      fetchBtn.disabled = true; fetchBtn.textContent = '拉取中…';
+      try {
+        const list = await fetchModelList(base, key);
+        picked = list.slice();
+        modelBox.replaceChildren();
+        list.forEach((m) => {
+          const item = document.createElement('label');
+          item.className = 'conn-model-item checked';
+          item.innerHTML = `<input type="checkbox" checked> <span>${escapeHtml(m)}</span>`;
+          item.querySelector('input').addEventListener('change', (e) => {
+            picked = e.target.checked ? [...new Set([...picked, m])] : picked.filter((x) => x !== m);
+          });
+          modelBox.append(item);
+        });
+        toast(`已拉取 ${list.length} 个模型，勾选要保存的模型 ✓`);
+      } catch (e) {
+        toast('拉取失败：' + describeErr(e));
+      } finally {
+        fetchBtn.disabled = false; fetchBtn.textContent = '拉取模型';
+      }
+    });
+    pane.append(fetchBtn, modelBox);
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button'; saveBtn.className = 'primary small';
+    saveBtn.textContent = '保存新档案';
+    saveBtn.addEventListener('click', async () => {
+      const name = $('#new-name').value.trim();
+      const base = $('#new-base').value.trim();
+      const key = $('#new-key').value.trim();
+      if (!name) { toast('请填写档案名称'); return; }
+      if (!base || !key) { toast('请填写地址和密钥'); return; }
+      const prev = await getSettings();
+      const exist = readProfiles(prev);
+      if (exist.some((x) => x.name === name)) { toast('已存在同名档案'); return; }
+      const model = picked[0] || '';
+      exist.push({ name, base, key, models: picked, model });
+      await saveSettings({ api_profiles: JSON.stringify(exist), active_profile: name });
+      toast('新档案已保存 ✓');
+      backToList();
+    });
+    pane.append(saveBtn);
+  }
+}
+
 async function renderSettings() {
   const box = $('view-settings');
   const s = await getSettings();
@@ -3081,6 +3700,7 @@ async function renderSettings() {
 
   SETTING_FIELDS.forEach((f) => {
     if (f.category !== g.key) return;
+    if (['api_base', 'api_key', 'api_model'].includes(f.key)) return; // 连接三字段由三级档案界面处理
     const isPwdField = f.key === 'root_password' || f.key === 'visitor_password';
     if (isPwdField && !isRoot()) return;
     pane.append(buildField(f));
@@ -3111,19 +3731,17 @@ async function renderSettings() {
     await renderPersonaProposals(pane);
   }
 
-  /* 连接与模型：中转站档案行 */
+  /* 故事书：复用世界书条目列表（新增 / 编辑 / 导入 / 导出） */
+  if (g.key === 'worldbook') {
+    const wbBox = document.createElement('div');
+    wbBox.id = 'settings-worldbook';
+    pane.append(wbBox);
+    await renderList('worldbook', wbBox);
+  }
+
+  /* 连接与模型：三级档案导航（档案列表 → 档案详情 / 新建连接） */
   if (g.key === 'model') {
-    const profileRow = document.createElement('div');
-    profileRow.className = 'form-row profile-row';
-    profileRow.innerHTML = `<label>连接档案（中转站）</label>
-      <div class="profile-controls">
-        <select id="set-profile"></select>
-        <button class="ghost small" id="profile-save" type="button">存为新档案</button>
-        <button class="ghost small" id="profile-update" type="button">更新当前</button>
-        <button class="ghost small danger" id="profile-del" type="button">删除档案</button>
-      </div>
-      <p class="profile-hint" id="profile-hint"></p>`;
-    pane.prepend(profileRow);
+    await renderConnPanel(pane, s);
   }
 
   /* 聊天外观：自定义背景图 */
@@ -3164,80 +3782,6 @@ async function renderSettings() {
   /* ---------- 事件绑定 ---------- */
   const backBtn = $('settings-back');
   if (backBtn) backBtn.addEventListener('click', () => { state.settingsGroup = null; renderSettings(); });
-
-  const profileSel = $('set-profile');
-  if (profileSel) {
-    const refreshProfileSelect = () => {
-      const list = readProfiles(s);
-      const hint = $('profile-hint');
-      profileSel.replaceChildren();
-      if (!list.length) {
-        const o = document.createElement('option'); o.value = ''; o.textContent = '（未保存档案，使用下方单组配置）';
-        profileSel.append(o);
-        if (hint) hint.textContent = '还没有保存档案；填好下方地址 / 密钥 / 模型后，点「存为新档案」即可复用。';
-        return;
-      }
-      list.forEach((p) => {
-        const o = document.createElement('option'); o.value = p.name; o.textContent = p.name;
-        if (p.name === s.active_profile) o.selected = true;
-        profileSel.append(o);
-      });
-      if (hint) {
-        const names = list.map((p) => p.name).join('、');
-        const cur = list.find((p) => p.name === s.active_profile);
-        hint.textContent = cur ? `已存 ${list.length} 个档案：${names}；当前使用「${cur.name}」。` : `已存 ${list.length} 个档案：${names}；当前未选中档案，使用下方单组配置。`;
-      }
-    };
-    refreshProfileSelect();
-
-    profileSel.addEventListener('change', () => {
-      const p = readProfiles(s).find((x) => x.name === profileSel.value);
-      if (p) {
-        $('set-api_base').value = p.base || '';
-        $('set-api_key').value = p.key || '';
-        $('set-api_model').value = p.model || '';
-      }
-    });
-
-    const readConnFields = () => ({
-      base: ($('set-api_base')?.value || '').trim(),
-      key: ($('set-api_key')?.value || '').trim(),
-      model: ($('set-api_model')?.value || '').trim(),
-    });
-
-    $('profile-save').addEventListener('click', async () => {
-      const name = await promptDialog('给这个中转站起个名字（如：摇光主站、备用中转 A）：', '', '档案名称');
-      if (!name) return;
-      const profiles = readProfiles(s);
-      const nm = name.trim();
-      if (profiles.some((p) => p.name === nm)) { toast('已存在同名档案，可直接「更新当前」'); return; }
-      profiles.push({ name: nm, ...readConnFields() });
-      await saveSettings({ api_profiles: JSON.stringify(profiles), active_profile: nm });
-      toast('已保存档案 ✓');
-      renderSettings();
-    });
-
-    $('profile-update').addEventListener('click', async () => {
-      const profiles = readProfiles(s);
-      const idx = profiles.findIndex((p) => p.name === profileSel.value);
-      if (idx < 0) { toast('当前没有选中的档案'); return; }
-      profiles[idx] = { ...profiles[idx], ...readConnFields() };
-      await saveSettings({ api_profiles: JSON.stringify(profiles), active_profile: profileSel.value });
-      toast('档案已更新 ✓');
-      renderSettings();
-    });
-
-    $('profile-del').addEventListener('click', async () => {
-      const name = profileSel.value;
-      if (!name) { toast('没有可删除的档案'); return; }
-      const ok = await confirmDialog(`确定删除档案「${name}」吗？仅删除保存的配置，不影响聊天记录。`, '删除档案');
-      if (!ok) return;
-      const profiles = readProfiles(s).filter((p) => p.name !== name);
-      await saveSettings({ api_profiles: JSON.stringify(profiles), active_profile: '' });
-      toast('档案已删除');
-      renderSettings();
-    });
-  }
 
   const personaFileBtn = $('persona-file');
   if (personaFileBtn) personaFileBtn.addEventListener('click', async () => {
@@ -3302,42 +3846,9 @@ async function renderSettings() {
       if (!el) return;
       obj[f.key] = f.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value.trim();
     });
-    if (obj.api_model) {
-      const prev = await getSettings();
-      const recent = readRecentModels(prev).filter((m) => m !== obj.api_model);
-      recent.unshift(obj.api_model);
-      obj.recent_models = JSON.stringify(recent.slice(0, 20));
-    }
-    const prev = await getSettings();
-    if (profileSel) {
-      const profiles = readProfiles(prev);
-      const selName = profileSel.value;
-      const idx = profiles.findIndex((p) => p.name === selName);
-      if (idx >= 0) profiles[idx] = { ...profiles[idx], base: obj.api_base, key: obj.api_key, model: obj.api_model };
-      obj.api_profiles = JSON.stringify(profiles);
-      obj.active_profile = selName;
-    }
     await saveSettings(obj);
     await renderChat();
     toast('配置已保存 ✓');
-  });
-
-  const fetchBtn = $('fetch-models');
-  if (fetchBtn) fetchBtn.addEventListener('click', async () => {
-    fetchBtn.disabled = true;
-    fetchBtn.textContent = '拉取中…';
-    try {
-      const list = await fetchModelList();
-      state.fetchedModels = list;
-      const prev = await getSettings();
-      fillModelSelect($('set-api_model'), $('set-api_model').value, readRecentModels(prev), list);
-      toast(`已拉取 ${list.length} 个模型 ✓`);
-    } catch (e) {
-      toast('拉取失败：' + describeErr(e));
-    } finally {
-      fetchBtn.disabled = false;
-      fetchBtn.textContent = '拉取模型';
-    }
   });
 
   const exportBtn = $('backup-export');
@@ -3372,7 +3883,7 @@ const VIEW_MAP = {
   memory: renderMemory,
   diary: renderDiary,
   health: renderHealth,
-  study: () => renderList('study', 'view-study'),
+  study: renderStudy,
   anniv: renderAnniv,
   couple: renderCouple,
   rules: renderRules,
@@ -3397,7 +3908,6 @@ const DRAWER_GROUPS = [
   { label: '心事与记忆', items: [
     ['diary', '我们的日记', '📖', '他记下的事和对你的看法'],
     ['memory', '记忆库', '🧠', '他记得的每一件小事'],
-    ['worldbook', '故事设定', '🌍', '属于你们两人的设定'],
   ] },
   { label: '家规与相处', items: [
     ['rules', '家规与相处账', '🤝', '一起守的约定 · 过错记录'],
@@ -3565,6 +4075,8 @@ async function ensureSchema() {
   }
   /* 日记类型：event=他记录的事，view=他对我的看法；已存在则忽略 */
   try { await sql("ALTER TABLE diary ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'event'"); } catch { /* 列已存在 */ }
+  /* 日记心情：他记下这条时的情绪；已存在则忽略 */
+  try { await sql("ALTER TABLE diary ADD COLUMN mood TEXT NOT NULL DEFAULT ''"); } catch { /* 列已存在 */ }
   /* 待办是否已被主动消息问过；已存在则忽略 */
   try { await sql("ALTER TABLE reminders ADD COLUMN proactive_sent INTEGER NOT NULL DEFAULT 0"); } catch { /* 列已存在 */ }
   /* 人设自我修改提议：先待确认，点头后才写入底层人设，不开放直接自改 */
@@ -3594,6 +4106,19 @@ async function ensureSchema() {
     content TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
   )`);
+  /* 学习报告：日报 / 周报，晚间汇总未完成与逾期学习任务成文留档 */
+  await sql(`CREATE TABLE IF NOT EXISTS study_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    period_label TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '日报',
+    title TEXT,
+    content TEXT NOT NULL,
+    task_refs TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+  )`);
+  /* 家规履约状态：遵守中 / 待留意 / 已违反；已存在则忽略 */
+  try { await sql("ALTER TABLE core_rules ADD COLUMN status TEXT NOT NULL DEFAULT '遵守中'"); } catch { /* 列已存在 */ }
 }
 
 async function boot() {
@@ -3609,6 +4134,7 @@ async function boot() {
     document.querySelector('.app').classList.remove('booting');
     setInterval(pollReminders, 30000);
     setInterval(pollProactive, 30000);
+    setInterval(pollStudyReport, 30000);
   } catch (error) {
     document.querySelector('.app').classList.remove('booting');
     toast('数据加载失败，请刷新重试');

@@ -1,0 +1,16 @@
+{
+  "name": "companion-space",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@tianacloud/serverless": "0.1.0",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "vite": "7.3.6"
+  }
+}

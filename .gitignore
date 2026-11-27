@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.tiana-home/
+.tiana-tmp/
+.env
+*.local
+source.json

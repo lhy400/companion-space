@@ -1,0 +1,95 @@
+<div class="app booting">
+  <div class="boot-loader"><i></i></div>
+  <header class="topbar">
+    <div class="brand">
+      <img id="his-avatar" class="avatar" alt="他的头像">
+      <div class="brand-text">
+        <span class="brand-name">起居室</span>
+        <span class="brand-scene" id="brand-scene">我们的家 · 沙发与对话</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span class="stark-badge" title="斯塔克大厦 · 连线中"><i class="stark-dot"></i>STARK<span class="stark-link">连线中</span></span>
+      <button class="ghost small" id="menu-btn" type="button">☰ 这个家</button>
+    </div>
+  </header>
+  <main class="main">
+    <section class="view-screen" id="view-chat"></section>
+  </main>
+
+  <div class="drawer-back hidden" id="drawer-back"></div>
+  <aside class="drawer hidden" id="drawer" aria-label="功能抽屉">
+    <div class="drawer-head">
+      <button class="ghost small drawer-back-nav hidden" id="drawer-back-nav" type="button">←</button>
+      <div class="drawer-title" id="drawer-title">这个家的各个角落</div>
+      <button class="ghost small" id="drawer-close" type="button">✕</button>
+    </div>
+    <nav class="drawer-nav" id="drawer-nav"></nav>
+    <div class="drawer-body" id="drawer-body">
+      <section class="view-screen hidden" id="view-today"></section>
+      <section class="view-screen hidden" id="view-remind"></section>
+      <section class="view-screen hidden" id="view-vitals"></section>
+      <section class="view-screen hidden" id="view-memory"></section>
+      <section class="view-screen hidden" id="view-diary"></section>
+      <section class="view-screen hidden" id="view-health"></section>
+      <section class="view-screen hidden" id="view-study"></section>
+      <section class="view-screen hidden" id="view-anniv"></section>
+      <section class="view-screen hidden" id="view-couple"></section>
+      <section class="view-screen hidden" id="view-ledger"></section>
+      <section class="view-screen hidden" id="view-rules"></section>
+      <section class="view-screen hidden" id="view-worldbook"></section>
+      <section class="view-screen hidden" id="view-settings"></section>
+    </div>
+  </aside>
+</div>
+
+<div class="modal-back hidden" id="login-modal">
+  <div class="modal login-box">
+    <h3>进入空间</h3>
+    <p class="modal-sub" id="login-hint">请输入密码选择身份进入。</p>
+    <form autocomplete="off" onsubmit="return false">
+      <div class="form-row">
+        <input type="password" id="login-password" placeholder="密码" autocomplete="new-password" name="login-pwd">
+      </div>
+      <div class="actions">
+        <button class="primary" id="login-ok" type="button">进入</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-back hidden" id="form-modal">
+  <div class="modal">
+    <h3 id="form-title">编辑</h3>
+    <div id="form-body"></div>
+    <div class="actions">
+      <button id="form-cancel">取消</button>
+      <button class="primary" id="form-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-back hidden" id="confirm-modal">
+  <div class="modal">
+    <h3 id="confirm-title">确认操作</h3>
+    <p class="modal-sub" id="confirm-text"></p>
+    <div class="actions">
+      <button id="confirm-cancel">取消</button>
+      <button class="primary confirm-danger" id="confirm-ok">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-back hidden" id="import-modal">
+  <div class="modal">
+    <h3 id="import-title">导入</h3>
+    <p class="modal-sub" id="import-hint"></p>
+    <div id="import-body"></div>
+    <div class="actions">
+      <button id="import-cancel">取消</button>
+      <button class="primary" id="import-ok">导入</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>

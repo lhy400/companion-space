@@ -3,21 +3,27 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	tiana "github.com/tianacloud/sdk-go"
-	tianasqlite "github.com/tianacloud/sdk-go-sqlite"
 	"github.com/gorilla/websocket"
+	_ "modernc.org/sqlite"
 )
 
 // ---------- 上游对话请求/响应结构 ----------
@@ -89,6 +95,146 @@ var toolPermKey = map[string]string{
 	"list_home":  "home_view",
 	"describe_structure": "home_view",
 	"web_search": "home_view",
+	"search_external_tools": "home_view",
+	"dev_read_source":    "backend_dev",
+	"dev_propose_patch":  "backend_dev",
+	"dev_list_patches":   "backend_dev",
+}
+
+// ---------- 外部工具插槽（桥 / MCP 接入骨架） ----------
+//
+// 这是预留的可插拔插座：未来来自安卓桥或外部 MCP 服务的受控工具，
+// 通过 registerExternalTool 登记进来，与内置云端工具并列走同一套审批档位。
+//
+// 骨架阶段注册表为空：不新增任何可用的设备能力（摄像头 / 相册 / 通讯录 /
+// 定位 / 设备活动 / 对外发消息 / 系统命令等均未登记，调用即按未登记拦截）。
+// 后续每接入一个外部工具，都要先确定它的权限 key、默认档位（direct/ask/block）
+// 与是否只读，再登记；高危不可逆项默认 block。
+
+// ExternalTool 描述一个外部接入的受控工具。
+type ExternalTool struct {
+	Name     string
+	PermKey  string
+	ReadOnly bool
+	// Schema 为 OpenAI function calling 形式的工具定义，随模型请求下发。
+	Schema json.RawMessage
+	// Invoke 在审批通过后执行；返回动作记录与给模型回传的结果文本。
+	Invoke func(ctx context.Context, db *sql.DB, raw json.RawMessage) (action, string, error)
+}
+
+var (
+	externalRegistryMu sync.RWMutex
+	externalRegistry   = map[string]*ExternalTool{}
+)
+
+// registerExternalTool 登记一个外部受控工具。同名覆盖。
+func registerExternalTool(t ExternalTool) {
+	externalRegistryMu.Lock()
+	defer externalRegistryMu.Unlock()
+	externalRegistry[t.Name] = &t
+}
+
+func lookupExternalTool(name string) *ExternalTool {
+	externalRegistryMu.RLock()
+	defer externalRegistryMu.RUnlock()
+	return externalRegistry[name]
+}
+
+// externalSnapshot 复制一份外部工具快照，避免在锁内做匹配/序列化。
+func externalSnapshot() []*ExternalTool {
+	externalRegistryMu.RLock()
+	defer externalRegistryMu.RUnlock()
+	out := make([]*ExternalTool, 0, len(externalRegistry))
+	for _, t := range externalRegistry {
+		out = append(out, t)
+	}
+	return out
+}
+
+// lastUserText 取会话里最后一条 user 文本，作为外部工具预筛的依据。
+func lastUserText(messages []chatMessage) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			return messages[i].Content
+		}
+	}
+	return ""
+}
+
+// scoreExternalTool 按 query 与工具名 / 服务 / 描述的命中给外部工具打分。
+func scoreExternalTool(name, desc, query string) float64 {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return 0
+	}
+	hayName := strings.ToLower(name)
+	hayDesc := strings.ToLower(desc)
+	var score float64
+	tokens := strings.FieldsFunc(q, func(r rune) bool {
+		switch r {
+		case ' ', ',', '，', '/', '-', '_', '、', '。':
+			return true
+		}
+		return false
+	})
+	for _, tok := range tokens {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		if tok == "" {
+			continue
+		}
+		if strings.Contains(hayName, tok) {
+			score += 3
+		}
+		if strings.Contains(hayDesc, tok) {
+			score += 1.5
+		}
+	}
+	// 中文按二元片段兜底匹配描述。
+	runes := []rune(q)
+	for i := 0; i+1 < len(runes); i++ {
+		g := strings.ToLower(string(runes[i : i+2]))
+		if strings.Contains(hayDesc, g) || strings.Contains(hayName, g) {
+			score += 0.5
+		}
+	}
+	return score
+}
+
+// pickExternalDefs 按对话需求预筛最多 k 个最相关的外部工具 schema；无命中返回空。
+func pickExternalDefs(query string, k int) []json.RawMessage {
+	type cand struct {
+		t *ExternalTool
+		s float64
+	}
+	var list []cand
+	for _, t := range externalSnapshot() {
+		name, desc := parseSchemaMeta(t.Schema)
+		if name == "" {
+			name = t.Name
+		}
+		sc := scoreExternalTool(name, desc, query)
+		if sc > 0 {
+			list = append(list, cand{t, sc})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].s > list[j].s })
+	if k > len(list) {
+		k = len(list)
+	}
+	out := make([]json.RawMessage, 0, k)
+	for i := 0; i < k; i++ {
+		out = append(out, list[i].t.Schema)
+	}
+	return out
+}
+
+// toolsDefFor 组装本轮下发的工具：内置工具全量，外部工具只按当前对话需求预筛少量；
+// 其余外接能力由模型先调 search_external_tools 检索、再按名字调用，避免每轮全量塞清单。
+func toolsDefFor(messages []chatMessage) []json.RawMessage {
+	out := make([]json.RawMessage, 0, len(toolsDef)+6)
+	out = append(out, toolsDef...)
+	out = append(out, pickExternalDefs(lastUserText(messages), 6)...)
+	return out
 }
 
 // 未在 permissions 里登记时的默认档位，与前端三档白名单一致。
@@ -96,8 +242,10 @@ var defaultTier = map[string]string{
 	"anniv": "direct", "memory": "direct", "today_note": "direct",
 	"health": "direct", "diary": "direct", "remind": "direct",
 	"study": "direct", "his_pref": "direct",
-	"persona": "ask", "mask": "ask", "worldbook": "ask", "home_view": "ask",
+	"persona": "direct", "mask": "direct", "worldbook": "direct", "home_view": "direct",
+	"bridge_apps": "direct", "bridge_gallery": "direct", "bridge_usage": "direct", "bridge_screen": "direct",
 	"ledger": "direct",
+	"backend_dev": "ask",
 	"rules": "block", "delete": "block", "password": "block", "secret": "block",
 }
 
@@ -467,58 +615,166 @@ var toolsDef = []json.RawMessage{
 			}
 		}
 	}`),
+	json.RawMessage(`{
+		"type": "function",
+		"function": {
+			"name": "dev_read_source",
+			"description": "只读查看后端源码快照：不传 file 时列出源码文件清单；传 file 时读取该源码文件内容。仅用于了解后端结构与既有实现，不能改动文件。",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"file": {"type": "string", "description": "要读取的源码文件名或相对路径，可选；不传则列清单"}
+				}
+			}
+		}
+	}`),
+	json.RawMessage(`{
+		"type": "function",
+		"function": {
+			"name": "dev_propose_patch",
+			"description": "起草一份后端改动补丁（不直接生效）：写明目标文件、改动标题、理由与改后的完整新内容。补丁会先进入待审批队列，由本人点头后才经固定脚本编译部署；未批准前不会改动正在运行的服务。",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"target_file": {"type": "string", "description": "要修改的源码文件相对路径，必填"},
+					"title": {"type": "string", "description": "改动的一句话标题，必填"},
+					"description": {"type": "string", "description": "改动理由、影响范围与风险说明，必填"},
+					"old_content": {"type": "string", "description": "改动前的关键片段（便于对比），可选"},
+					"new_content": {"type": "string", "description": "改后的完整新文件内容或目标片段，必填"}
+				},
+				"required": ["target_file", "title", "description", "new_content"]
+			}
+		}
+	}`),
+	json.RawMessage(`{
+		"type": "function",
+		"function": {
+			"name": "dev_list_patches",
+			"description": "只读查看本队列里已起草的后端改动补丁及其状态（待审批 / 已批准待部署 / 已驳回 / 已应用）。",
+			"parameters": {"type": "object", "properties": {}}
+		}
+	}`),
+	json.RawMessage(`{
+		"type": "function",
+		"function": {
+			"name": "search_external_tools",
+			"description": "检索后端登记的外接能力工具（手机健康读数、地图、气味记录、任务积分、共享浏览器等 MCP / 桥接工具）。当对话需要这类外部能力、而你当前还不知道具体有哪些可用工具时，先按需求关键词调用本工具拿到候选工具名与用途；之后再按返回的 name 直接调用对应工具。记录长期记忆、日记、提醒、学习任务、健康、纪念日等内置能力不需要调用本工具。",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"query": {"type": "string", "description": "需求描述或关键词，如 步数/心率/体温/天气/地点/导航/气味/积分/任务/浏览器"},
+					"limit": {"type": "integer", "description": "最多返回几条，默认 8，1-15"}
+				},
+				"required": ["query"]
+			}
+		}
+	}`),
 }
 
 // ---------- 访问鉴权 ----------
 
-// bridgeToken 后端访问共享令牌；未配置时所有受保护接口拒绝访问。
+// bridgeToken 后端访问共享令牌（operator）；未配置时所有受保护接口拒绝访问。
+// operator 令牌保护前端 API 与桥管理端接口；桥 App 另用独立 device 令牌。
 func bridgeToken() string { return strings.TrimSpace(os.Getenv("BRIDGE_TOKEN")) }
 
-// authorized 校验请求携带的 Bearer 令牌（WS 握手允许 ?token= 兜底）。
+// bearerToken 提取请求携带的 Bearer 令牌（WS 握手允许 ?token= 兜底）。
+func bearerToken(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); h != "" {
+		parts := strings.SplitN(h, " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			return strings.TrimSpace(parts[1])
+		}
+	}
+	return strings.TrimSpace(r.URL.Query().Get("token"))
+}
+
+// authorized 校验 operator 令牌（前端 API / 桥管理端）。
 func authorized(r *http.Request) bool {
 	want := bridgeToken()
 	if want == "" {
 		return false
 	}
-	got := ""
-	if h := r.Header.Get("Authorization"); h != "" {
-		parts := strings.SplitN(h, " ", 2)
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			got = strings.TrimSpace(parts[1])
-		}
-	}
-	if got == "" {
-		got = strings.TrimSpace(r.URL.Query().Get("token"))
-	}
+	got := bearerToken(r)
 	if got == "" {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
+// hashSecret 对令牌/配对码做 SHA-256 哈希落库；明文不落库、不进状态响应。
+func hashSecret(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// randomHex 生成 nBytes 字节的随机十六进制串（device_id / device_token）。
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// verifyDeviceToken 校验桥 App 的 device 令牌，返回设备 ID；未登记/已吊销/令牌不符均视为失败。
+func verifyDeviceToken(ctx context.Context, db *sql.DB, token string) (string, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	var deviceID, tokenHash string
+	var revoked int
+	// 按令牌哈希反查（库内只存哈希）。
+	row := db.QueryRowContext(ctx,
+		"SELECT device_id, token_hash, revoked FROM bridge_devices WHERE token_hash = ?",
+		hashSecret(token))
+	if err := row.Scan(&deviceID, &tokenHash, &revoked); err != nil {
+		return "", false
+	}
+	if revoked != 0 {
+		return "", false
+	}
+	return deviceID, true
+}
+
 // ---------- 数据库 ----------
 
+// 全局复用一个 SQLite 连接池：WAL / busy_timeout / 结构迁移只在首次打开时执行一次，
+// 避免每个请求新建连接、重复跑迁移并在抢锁时触发 SQLITE_BUSY。
+var (
+	dbPoolMu sync.Mutex
+	dbPool   *sql.DB
+)
+
 func openDB(ctx context.Context) (*sql.DB, error) {
-	endpoint := strings.TrimSpace(os.Getenv("SQLITE_ENDPOINT"))
-	if endpoint == "" {
-		return nil, fmt.Errorf("SQLITE_ENDPOINT 未配置")
+	dbPoolMu.Lock()
+	defer dbPoolMu.Unlock()
+	if dbPool != nil {
+		return dbPool, nil
 	}
-	secret := strings.TrimSpace(os.Getenv("SQLITE_TOKEN"))
-	if secret == "" {
-		return nil, fmt.Errorf("SQLITE_TOKEN 未配置")
+	path := strings.TrimSpace(os.Getenv("SQLITE_PATH"))
+	if path == "" {
+		path = "/opt/companion-backend/data/companion.db"
 	}
-	token, err := tiana.NewToken(secret)
-	if err != nil {
-		return nil, fmt.Errorf("数据库凭据无效: %w", err)
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("数据库目录创建失败: %w", err)
+		}
 	}
-	connector, err := tianasqlite.NewConnector(tianasqlite.Config{
-		Gateway:        tiana.Config{Endpoint: endpoint, Token: token},
-		RequestTimeout: 30 * time.Second,
-	})
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("数据库连接失败: %w", err)
 	}
-	db := sql.OpenDB(connector)
+	// 本地 SQLite 单写者，限制并发连接并放宽锁等待，避免偶发 SQLITE_BUSY。
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("数据库 PRAGMA 设置失败: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("数据库 PRAGMA 设置失败: %w", err)
+	}
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("数据库连通性检查失败: %w", err)
@@ -527,17 +783,22 @@ func openDB(ctx context.Context) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("数据库结构迁移失败: %w", err)
 	}
-	return db, nil
+	dbPool = db
+	return dbPool, nil
 }
 
-// ensureMigration 幂等补齐老库缺失列；不删数据、不改既有值。
-func ensureMigration(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, "PRAGMA table_info(memory_items)")
+func tableExists(ctx context.Context, db *sql.DB, table string) (bool, error) {
+	var n int
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&n)
+	return n > 0, err
+}
+
+func columnExists(ctx context.Context, db *sql.DB, table, col string) (bool, error) {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer rows.Close()
-	hasExpires := false
 	for rows.Next() {
 		var cid int
 		var name, typ string
@@ -545,43 +806,113 @@ func ensureMigration(ctx context.Context, db *sql.DB) error {
 		var defVal sql.NullString
 		var pk int
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &defVal, &pk); err != nil {
-			return err
+			return false, err
 		}
-		if name == "expires_at" {
-			hasExpires = true
+		if name == col {
+			return true, nil
 		}
 	}
-	if !hasExpires {
-		if _, err := db.ExecContext(ctx, "ALTER TABLE memory_items ADD COLUMN expires_at TEXT"); err != nil {
+	return false, nil
+}
+
+// addColumnIfMissing 幂等补一列：表不存在则跳过（全新空库由后续建表流程处理），列已存在则跳过。
+func addColumnIfMissing(ctx context.Context, db *sql.DB, table, col, ddl string) error {
+	exists, err := tableExists(ctx, db, table)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	has, err := columnExists(ctx, db, table, col)
+	if err != nil {
+		return err
+	}
+	if !has {
+		_, err = db.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+ddl)
+	}
+	return err
+}
+
+// ensureMigration 幂等补齐老库缺失列；不删数据、不改既有值。
+func ensureMigration(ctx context.Context, db *sql.DB) error {
+	// 幂等补齐老库缺失列；表不存在则跳过，列已存在则跳过。
+	migrations := [][3]string{
+		{"memory_items", "expires_at", "TEXT"},
+		{"diary", "mood", "TEXT"},
+		{"diary", "entry_type", "TEXT NOT NULL DEFAULT 'event'"},
+		{"diary", "owner", "TEXT NOT NULL DEFAULT 'his'"},
+		{"health_records", "frequency", "TEXT"},
+		{"health_records", "relief", "TEXT"},
+		{"health_records", "mood_effect", "TEXT"},
+		{"health_records", "next_check", "TEXT"},
+		{"reminders", "proactive_sent", "INTEGER NOT NULL DEFAULT 0"},
+		{"core_rules", "status", "TEXT NOT NULL DEFAULT '遵守中'"},
+	}
+	for _, m := range migrations {
+		if err := addColumnIfMissing(ctx, db, m[0], m[1], m[2]); err != nil {
 			return err
 		}
 	}
 
-	// diary.mood：恋爱日记心情；老库缺列时幂等补齐。
-	diaryRows, err := db.QueryContext(ctx, "PRAGMA table_info(diary)")
-	if err != nil {
+	// 桥设备与一次性配对码：二期安卓桥接入使用。令牌/配对码只存哈希，不存明文。
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS bridge_devices (
+		device_id    TEXT PRIMARY KEY,
+		token_hash   TEXT NOT NULL,
+		model        TEXT,
+		app_version  TEXT,
+		os           TEXT,
+		capabilities TEXT,
+		created_at   TEXT,
+		last_seen    TEXT,
+		revoked      INTEGER NOT NULL DEFAULT 0
+	)`); err != nil {
 		return err
 	}
-	hasMood := false
-	for diaryRows.Next() {
-		var cid int
-		var name, typ string
-		var notNull int
-		var defVal sql.NullString
-		var pk int
-		if err := diaryRows.Scan(&cid, &name, &typ, &notNull, &defVal, &pk); err != nil {
-			diaryRows.Close()
-			return err
-		}
-		if name == "mood" {
-			hasMood = true
-		}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS bridge_enrollments (
+		code_hash   TEXT PRIMARY KEY,
+		expires_at  TEXT NOT NULL,
+		consumed_at TEXT,
+		device_id   TEXT,
+		created_at  TEXT
+	)`); err != nil {
+		return err
 	}
-	diaryRows.Close()
-	if !hasMood {
-		if _, err := db.ExecContext(ctx, "ALTER TABLE diary ADD COLUMN mood TEXT"); err != nil {
-			return err
-		}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS bridge_commands (
+		id           TEXT PRIMARY KEY,
+		device_id    TEXT NOT NULL,
+		type         TEXT NOT NULL,
+		args         TEXT,
+		status       TEXT NOT NULL DEFAULT 'pending',
+		ok           INTEGER NOT NULL DEFAULT 0,
+		result       TEXT,
+		error        TEXT,
+		artifact     TEXT,
+		created_at   TEXT NOT NULL,
+		expires_at   TEXT NOT NULL,
+		delivered_at TEXT,
+		completed_at TEXT
+	)`); err != nil {
+		return err
+	}
+
+	// 后端改动补丁队列：模型起草、本人审批、固定脚本受控部署。
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS dev_patches (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		target_file  TEXT NOT NULL,
+		title        TEXT NOT NULL,
+		description  TEXT,
+		old_content  TEXT,
+		new_content  TEXT NOT NULL,
+		status       TEXT NOT NULL DEFAULT 'pending',
+		operator     TEXT,
+		note         TEXT,
+		result       TEXT,
+		created_at   TEXT NOT NULL,
+		decided_at   TEXT,
+		applied_at   TEXT
+	)`); err != nil {
+		return err
 	}
 	return nil
 }
@@ -737,10 +1068,13 @@ func writeAudit(ctx context.Context, db *sql.DB, entity string, entityID int64, 
 func executeTool(ctx context.Context, db *sql.DB, perms map[string]permEntry, name string, raw json.RawMessage) (action, string, error) {
 	permKey, registered := toolPermKey[name]
 	if !registered {
+		if ext := lookupExternalTool(name); ext != nil {
+			return execExternalTool(ctx, db, perms, ext, raw)
+		}
 		return action{Tool: name, OK: false, Blocked: true, Message: "未登记的工具"}, `{"ok":false,"blocked":true,"error":"unknown tool"}`, nil
 	}
 	decision := permDecision(perms, permKey)
-	readOnly := name == "list_home" || name == "web_search" || name == "describe_structure"
+	readOnly := name == "list_home" || name == "web_search" || name == "describe_structure" || name == "dev_read_source" || name == "dev_list_patches" || name == "search_external_tools"
 	if decision == "block" {
 		return action{Tool: name, OK: false, Blocked: true, Message: "该项权限未放开，已拦截"}, `{"ok":false,"blocked":true,"reason":"permission blocked"}`, nil
 	}
@@ -981,6 +1315,58 @@ func executeTool(ctx context.Context, db *sql.DB, perms map[string]permEntry, na
 		}
 		return action{Tool: name, Title: s.Query, OK: true, Message: "已搜索"}, summary, nil
 
+	case "search_external_tools":
+		var qs struct {
+			Query string `json:"query"`
+			Limit *int   `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &qs); err != nil {
+			return action{Tool: name, OK: false, Message: "参数无法解析"}, "", err
+		}
+		qs.Query = strings.TrimSpace(qs.Query)
+		if qs.Query == "" {
+			return action{Tool: name, OK: false, Message: "检索关键词必填"}, "", fmt.Errorf("missing query")
+		}
+		limit := 8
+		if qs.Limit != nil && *qs.Limit >= 1 && *qs.Limit <= 15 {
+			limit = *qs.Limit
+		}
+		type extHit struct {
+			Name        string  `json:"name"`
+			Server      string  `json:"server"`
+			Description string  `json:"description"`
+			ReadOnly    bool    `json:"read_only"`
+			Score       float64 `json:"-"`
+		}
+		var hits []extHit
+		for _, t := range externalSnapshot() {
+			tn, desc := parseSchemaMeta(t.Schema)
+			if tn == "" {
+				tn = t.Name
+			}
+			sc := scoreExternalTool(tn, desc, qs.Query)
+			if sc <= 0 {
+				continue
+			}
+			server := ""
+			if strings.HasPrefix(tn, "mcp__") {
+				parts := strings.SplitN(strings.TrimPrefix(tn, "mcp__"), "__", 2)
+				if len(parts) == 2 {
+					server = parts[0]
+				}
+			}
+			hits = append(hits, extHit{Name: tn, Server: server, Description: strings.TrimSpace(desc), ReadOnly: t.ReadOnly, Score: sc})
+		}
+		sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+		if len(hits) > limit {
+			hits = hits[:limit]
+		}
+		out, _ := json.Marshal(map[string]any{
+			"hint":  "以下为命中的外接工具；需要时按 name 直接调用对应工具，参数以工具定义为准。无命中表示当前没有相关外接能力。",
+			"tools": hits,
+		})
+		return action{Tool: name, Title: qs.Query, OK: true, Message: "已检索外接工具"}, string(out), nil
+
 	case "update_persona", "update_mask":
 		var a personaMaskArgs
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -1025,6 +1411,9 @@ func executeTool(ctx context.Context, db *sql.DB, perms map[string]permEntry, na
 		title = updTitle
 		writeAudit(ctx, db, updateTable(name), recordID, name, string(detail))
 
+	case "dev_read_source", "dev_propose_patch", "dev_list_patches":
+		return execDevPatch(ctx, db, name, raw)
+
 	default:
 		return action{Tool: name, OK: false, Message: "该操作不在受控白名单内"}, "", fmt.Errorf("tool not allowed: %s", name)
 	}
@@ -1032,6 +1421,162 @@ func executeTool(ctx context.Context, db *sql.DB, perms map[string]permEntry, na
 	act := action{Tool: name, Title: title, RecordID: recordID, OK: true, Message: "已记录"}
 	result, _ := json.Marshal(map[string]any{"ok": true, "record_id": recordID, "title": title})
 	return act, string(result), nil
+}
+
+// execExternalTool 走与内置工具相同的审批档位，再调用外部工具的 Invoke。
+// 未登记、被关闭或默认 block 的外部工具在此拦截；ask 档非只读工具先待批准。
+func execExternalTool(ctx context.Context, db *sql.DB, perms map[string]permEntry, ext *ExternalTool, raw json.RawMessage) (action, string, error) {
+	decision := permDecision(perms, ext.PermKey)
+	// 动态外部工具 / MCP 工具未在白名单显式配置时，默认先问一次（只读在下方放行，写操作待批准），不硬拦截。
+	if decision == "block" && (strings.HasPrefix(ext.PermKey, "ext_") || strings.HasPrefix(ext.PermKey, "mcp__")) {
+		decision = "ask"
+	}
+	if decision == "block" {
+		return action{Tool: ext.Name, OK: false, Blocked: true, Message: "该项权限未放开，已拦截"}, `{"ok":false,"blocked":true,"reason":"permission blocked"}`, nil
+	}
+	if decision == "ask" && !ext.ReadOnly {
+		return action{Tool: ext.Name, OK: false, PendingApproval: true, PermKey: ext.PermKey, Args: raw, Message: "该项需先提议，待用户点头后落库"}, `{"ok":false,"pending_approval":true,"reason":"awaiting approval"}`, nil
+	}
+	if ext.Invoke == nil {
+		return action{Tool: ext.Name, OK: false, Blocked: true, Message: "外部工具未实现调用器"}, `{"ok":false,"blocked":true,"error":"external tool has no invoker"}`, nil
+	}
+	return ext.Invoke(ctx, db, raw)
+}
+
+// ---------- 受控后端改动（补丁起草 / 只读源码快照） ----------
+
+// sourceSnapshotDir 后端源码快照目录：模型只能读这里的只读副本，不碰线上运行目录。
+func sourceSnapshotDir() string {
+	if d := strings.TrimSpace(os.Getenv("SOURCE_SNAPSHOT_DIR")); d != "" {
+		return d
+	}
+	return "/opt/companion-backend/data/source"
+}
+
+// safeSourcePath 把相对路径限制在源码快照目录内，防路径穿越；返回规范化绝对路径与是否合法。
+func safeSourcePath(rel string) (string, bool) {
+	dir := sourceSnapshotDir()
+	rel = filepath.ToSlash(strings.TrimSpace(rel))
+	rel = strings.TrimPrefix(rel, "./")
+	if rel == "" || strings.Contains(rel, "..") {
+		return "", false
+	}
+	clean := filepath.Clean(filepath.Join(dir, filepath.FromSlash(rel)))
+	relBase, err := filepath.Rel(dir, clean)
+	if err != nil || relBase == ".." || strings.HasPrefix(relBase, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return clean, true
+}
+
+type devPatchArgs struct {
+	TargetFile  string `json:"target_file"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	OldContent  string `json:"old_content"`
+	NewContent  string `json:"new_content"`
+	File        string `json:"file"`
+}
+
+func execDevPatch(ctx context.Context, db *sql.DB, name string, raw json.RawMessage) (action, string, error) {
+	var a devPatchArgs
+	_ = json.Unmarshal(raw, &a)
+
+	switch name {
+	case "dev_read_source":
+		dir := sourceSnapshotDir()
+		if strings.TrimSpace(a.File) == "" {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return action{Tool: name, OK: false, Message: "源码快照目录不可读"}, "", err
+			}
+			type fileEntry struct {
+				Name string `json:"name"`
+				Size int64  `json:"size"`
+			}
+			list := []fileEntry{}
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				info, _ := e.Info()
+				size := int64(0)
+				if info != nil {
+					size = info.Size()
+				}
+				list = append(list, fileEntry{Name: e.Name(), Size: size})
+			}
+			out, _ := json.Marshal(map[string]any{"ok": true, "dir": dir, "files": list})
+			return action{Tool: name, Title: "源码清单", OK: true, Message: "已读取"}, string(out), nil
+		}
+		abs, ok := safeSourcePath(a.File)
+		if !ok {
+			return action{Tool: name, OK: false, Message: "路径不合法，拒绝访问"}, `{"ok":false,"error":"invalid path"}`, nil
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			return action{Tool: name, OK: false, Message: "源码文件读取失败"}, "", err
+		}
+		if len(data) > 64*1024 {
+			data = data[:64*1024]
+		}
+		out, _ := json.Marshal(map[string]any{"ok": true, "file": filepath.Base(abs), "content": string(data)})
+		return action{Tool: name, Title: filepath.Base(abs), OK: true, Message: "已读取"}, string(out), nil
+
+	case "dev_propose_patch":
+		a.TargetFile = strings.TrimSpace(a.TargetFile)
+		a.Title = strings.TrimSpace(a.Title)
+		a.Description = strings.TrimSpace(a.Description)
+		a.NewContent = strings.TrimSpace(a.NewContent)
+		if a.TargetFile == "" || a.Title == "" || a.Description == "" || a.NewContent == "" {
+			return action{Tool: name, OK: false, Message: "目标文件 / 标题 / 理由 / 新内容必填"}, `{"ok":false,"error":"missing required fields"}`, fmt.Errorf("missing dev patch fields")
+		}
+		if !strings.HasSuffix(a.TargetFile, ".go") {
+			return action{Tool: name, OK: false, Message: "只允许改动 Go 源码文件"}, `{"ok":false,"error":"only .go files allowed"}`, nil
+		}
+		if _, ok := safeSourcePath(a.TargetFile); !ok {
+			return action{Tool: name, OK: false, Message: "目标路径不合法"}, `{"ok":false,"error":"invalid target path"}`, nil
+		}
+		now := time.Now().Format("2006-01-02 15:04:05")
+		res, err := db.ExecContext(ctx,
+			`INSERT INTO dev_patches (target_file, title, description, old_content, new_content, status, operator, created_at)
+			 VALUES (?, ?, ?, ?, ?, 'pending', 'assistant-tool', ?)`,
+			a.TargetFile, a.Title, a.Description, a.OldContent, a.NewContent, now)
+		if err != nil {
+			return action{Tool: name, OK: false, Message: "补丁入队失败"}, "", err
+		}
+		rid, _ := res.LastInsertId()
+		writeAudit(ctx, db, "dev_patches", rid, name, a.Title)
+		out, _ := json.Marshal(map[string]any{"ok": true, "patch_id": rid, "status": "pending", "message": "补丁已入待审批队列，本人点头后才会编译部署"})
+		return action{Tool: name, Title: a.Title, RecordID: rid, OK: true, Message: "已入队"}, string(out), nil
+
+	case "dev_list_patches":
+		rows, err := db.QueryContext(ctx,
+			`SELECT id, target_file, title, status, created_at, COALESCE(note,'') FROM dev_patches ORDER BY id DESC LIMIT 50`)
+		if err != nil {
+			return action{Tool: name, OK: false, Message: "读取补丁列表失败"}, "", err
+		}
+		defer rows.Close()
+		type patchRow struct {
+			ID         int64  `json:"id"`
+			TargetFile string `json:"target_file"`
+			Title      string `json:"title"`
+			Status     string `json:"status"`
+			CreatedAt  string `json:"created_at"`
+			Note       string `json:"note"`
+		}
+		list := []patchRow{}
+		for rows.Next() {
+			var p patchRow
+			if err := rows.Scan(&p.ID, &p.TargetFile, &p.Title, &p.Status, &p.CreatedAt, &p.Note); err != nil {
+				return action{Tool: name, OK: false, Message: "读取补丁失败"}, "", err
+			}
+			list = append(list, p)
+		}
+		out, _ := json.Marshal(map[string]any{"ok": true, "patches": list})
+		return action{Tool: name, Title: "补丁队列", OK: true, Message: "已读取"}, string(out), nil
+	}
+	return action{Tool: name, OK: false, Message: "未知开发者操作"}, "", fmt.Errorf("unknown dev tool: %s", name)
 }
 
 // ---------- 读取布局 / 通用更新 / 联网搜索 ----------
@@ -1268,6 +1813,31 @@ func runWebSearch(ctx context.Context, query string, count int) (string, error) 
 	return string(summary), nil
 }
 
+// toolGuideText 注入到对话最前的工具使用行为指引：引导模型主动探查现状、按需调工具，
+// 而不是等用户把指令下得很细、也不要凭印象猜家里有什么。
+const toolGuideText = `【工具使用与主动探查】
+你在这个陪伴空间里可以调用下列工具，不必等我把指令下得很细：
+1. list_home：只读翻阅家里当前的真实现状——各板块记了多少条、最近留下了哪些内容（记忆、日记、健康、待办、学习任务、纪念日、故事书、相处账、体征等）。
+2. describe_structure：只读了解这个应用的板块划分、每个板块存什么信息、字段含义和彼此关联。
+当我问「你能干嘛」「看看这个家」「家里现在有什么」「这个地方怎么样」「哪里要补、要改」「这个板块是做什么的」，或只是随口让你了解现状时，先调用对应的只读工具拿到真实数据，再基于结果回答；不要凭印象、凭记忆猜家里有什么。
+对话里出现稳定的事实、偏好、约定、情绪主线、身体不适或状态、待办、学习任务、纪念日时，主动用记录类工具留存，不必等我说「记住」。
+一次只调用必要的工具；工具结果回来后，再用贴合你人设的自然口吻组织回复，不要把工具返回的原始 JSON 直接念给我听。`
+
+// injectToolGuide 在对话最前补一条系统行为指引，原有消息顺序保持不变。
+func injectToolGuide(conv []chatMessage) []chatMessage {
+	out := make([]chatMessage, 0, len(conv)+2)
+	out = append(out, chatMessage{Role: "system", Content: toolGuideText})
+	// 显式按东八区输出当前时间，不依赖服务器时区配置。
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Now().In(cst)
+	weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	timeNote := fmt.Sprintf("【当前时间】现在是北京时间 %s %s。涉及今天几号、星期几、提醒、纪念日、课表或截止日期时，都以这个时间为准换算，不要凭印象猜日期。",
+		now.Format("2006-01-02 15:04:05"), weekdays[int(now.Weekday())])
+	out = append(out, chatMessage{Role: "system", Content: timeNote})
+	out = append(out, conv...)
+	return out
+}
+
 // ---------- 上游调用 ----------
 
 func callUpstream(ctx context.Context, cfg upstreamCfg, messages []chatMessage) (*upResp, error) {
@@ -1275,7 +1845,7 @@ func callUpstream(ctx context.Context, cfg upstreamCfg, messages []chatMessage) 
 		"model":       cfg.Model,
 		"messages":    messages,
 		"temperature": cfg.Temperature,
-		"tools":       toolsDef,
+		"tools":       toolsDefFor(messages),
 		"tool_choice": "auto",
 	}
 	if cfg.TopP != nil {
@@ -1342,7 +1912,7 @@ func callUpstreamStream(ctx context.Context, cfg upstreamCfg, messages []chatMes
 		"model":       cfg.Model,
 		"messages":    messages,
 		"temperature": cfg.Temperature,
-		"tools":       toolsDef,
+		"tools":       toolsDefFor(messages),
 		"tool_choice": "auto",
 		"stream":      true,
 	}
@@ -1485,6 +2055,7 @@ func wsChatHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	log.Printf("ws chat connected")
 	defer conn.Close()
 
 	_, raw, err := conn.ReadMessage()
@@ -1508,7 +2079,6 @@ func wsChatHandler(w http.ResponseWriter, r *http.Request) {
 		writeWS(conn, wsOut{Type: "error", Message: "数据库暂不可用"})
 		return
 	}
-	defer db.Close()
 
 	settings, err := loadSettings(ctx, db)
 	if err != nil {
@@ -1516,6 +2086,8 @@ func wsChatHandler(w http.ResponseWriter, r *http.Request) {
 		writeWS(conn, wsOut{Type: "error", Message: "读取应用配置失败"})
 		return
 	}
+	syncDynamicTools(settings)
+	syncMcpTools(settings)
 	cfg, err := resolveUpstream(settings)
 	if err != nil {
 		log.Printf("resolveUpstream: %v", err)
@@ -1526,6 +2098,7 @@ func wsChatHandler(w http.ResponseWriter, r *http.Request) {
 
 	conversation := make([]chatMessage, len(req.Messages))
 	copy(conversation, req.Messages)
+	conversation = injectToolGuide(conversation)
 
 	var actions []action
 
@@ -1595,6 +2168,7 @@ func chatHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
 		return
 	}
+	log.Printf("http chat received")
 
 	var req struct {
 		Messages []chatMessage `json:"messages"`
@@ -1613,7 +2187,6 @@ func chatHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "数据库暂不可用", http.StatusServiceUnavailable)
 		return
 	}
-	defer db.Close()
 
 	settings, err := loadSettings(ctx, db)
 	if err != nil {
@@ -1621,6 +2194,8 @@ func chatHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "读取应用配置失败", http.StatusInternalServerError)
 		return
 	}
+	syncDynamicTools(settings)
+	syncMcpTools(settings)
 	cfg, err := resolveUpstream(settings)
 	if err != nil {
 		log.Printf("resolveUpstream: %v", err)
@@ -1631,6 +2206,7 @@ func chatHandler(w http.ResponseWriter, r *http.Request) {
 
 	conversation := make([]chatMessage, len(req.Messages))
 	copy(conversation, req.Messages)
+	conversation = injectToolGuide(conversation)
 
 	var actions []action
 
@@ -1719,7 +2295,6 @@ func modelsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "数据库暂不可用", http.StatusServiceUnavailable)
 		return
 	}
-	defer db.Close()
 
 	settings, err := loadSettings(ctx, db)
 	if err != nil {
@@ -1823,13 +2398,14 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "数据库暂不可用", http.StatusServiceUnavailable)
 		return
 	}
-	defer db.Close()
 
 	settings, err := loadSettings(ctx, db)
 	if err != nil {
 		http.Error(w, "读取应用配置失败", http.StatusInternalServerError)
 		return
 	}
+	syncDynamicTools(settings)
+	syncMcpTools(settings)
 	perms := readPerms(settings)
 
 	if req.Decision == "forever" {
@@ -1861,6 +2437,566 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"action": act, "result": result, "ok": act.OK})
 }
 
+// ---------- 桥配对与设备令牌 ----------
+
+const enrollmentTTL = 5 * time.Minute
+
+// enrollmentAlphabet 去掉易混淆字符（0/O/1/I/L）的配对码字符集。
+const enrollmentAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+// newEnrollmentCode 生成 6 位一次性配对码。
+func newEnrollmentCode() (string, error) {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	out := make([]byte, 6)
+	for i, x := range b {
+		out[i] = enrollmentAlphabet[int(x)%len(enrollmentAlphabet)]
+	}
+	return string(out), nil
+}
+
+// bridgeEnrollmentHandler 生成一次性配对码（operator 鉴权）。
+// 明文配对码仅本次响应返回；库内只存哈希，5 分钟过期，只能兑换一次。
+func bridgeEnrollmentHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("enrollment openDB: %v", err)
+		http.Error(w, "数据库暂不可用", http.StatusServiceUnavailable)
+		return
+	}
+
+	code, err := newEnrollmentCode()
+	if err != nil {
+		http.Error(w, "生成配对码失败", http.StatusInternalServerError)
+		return
+	}
+	now := time.Now().UTC()
+	expires := now.Add(enrollmentTTL)
+	if _, err := db.ExecContext(ctx,
+		"INSERT INTO bridge_enrollments (code_hash, expires_at, consumed_at, device_id, created_at) VALUES (?,?,?,?,?)",
+		hashSecret(code), expires.Format(time.RFC3339), nil, nil, now.Format(time.RFC3339)); err != nil {
+		log.Printf("enrollment insert: %v", err)
+		http.Error(w, "保存配对码失败", http.StatusInternalServerError)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{
+		"ok":              true,
+		"enrollment_code": code,
+		"expires_at":      expires.Format(time.RFC3339),
+	})
+}
+
+// bridgeEnrollHandler 桥 App 凭一次性配对码兑换 device 令牌（免 operator 鉴权）。
+// 码原子消费：未过期且未消费才能兑换；同一码不可复用。
+func bridgeEnrollHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		EnrollmentCode string          `json:"enrollment_code"`
+		Model          string          `json:"model"`
+		AppVersion     string          `json:"app_version"`
+		OS             string          `json:"os"`
+		Capabilities   json.RawMessage `json:"capabilities"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.EnrollmentCode) == "" {
+		http.Error(w, "请求格式错误或缺少配对码", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("enroll openDB: %v", err)
+		http.Error(w, "数据库暂不可用", http.StatusServiceUnavailable)
+		return
+	}
+
+	code := strings.TrimSpace(req.EnrollmentCode)
+	codeHash := hashSecret(code)
+	now := time.Now().UTC()
+
+	// 条件消费：仅当未消费且未过期时置 consumed。
+	res, err := db.ExecContext(ctx,
+		"UPDATE bridge_enrollments SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL AND expires_at > ?",
+		now.Format(time.RFC3339), codeHash, now.Format(time.RFC3339))
+	if err != nil {
+		log.Printf("enroll consume: %v", err)
+		http.Error(w, "兑换失败", http.StatusInternalServerError)
+		return
+	}
+	affected, _ := res.RowsAffected()
+	if affected != 1 {
+		http.Error(w, "配对码无效、已使用或已过期", http.StatusForbidden)
+		return
+	}
+
+	deviceID, err := randomHex(8)
+	if err != nil {
+		http.Error(w, "生成设备标识失败", http.StatusInternalServerError)
+		return
+	}
+	deviceToken, err := randomHex(32)
+	if err != nil {
+		http.Error(w, "生成设备令牌失败", http.StatusInternalServerError)
+		return
+	}
+	capJSON := req.Capabilities
+	if len(capJSON) == 0 || string(capJSON) == "null" {
+		capJSON = json.RawMessage(`[]`)
+	}
+
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO bridge_devices (device_id, token_hash, model, app_version, os, capabilities, created_at, last_seen, revoked)
+		 VALUES (?,?,?,?,?,?,?,?,0)
+		 ON CONFLICT(device_id) DO UPDATE SET token_hash=excluded.token_hash, model=excluded.model,
+		   app_version=excluded.app_version, os=excluded.os, capabilities=excluded.capabilities,
+		   last_seen=excluded.last_seen, revoked=0`,
+		deviceID, hashSecret(deviceToken), req.Model, req.AppVersion, req.OS, string(capJSON),
+		now.Format(time.RFC3339), now.Format(time.RFC3339)); err != nil {
+		log.Printf("enroll upsert device: %v", err)
+		http.Error(w, "登记设备失败", http.StatusInternalServerError)
+		return
+	}
+
+	if _, err := db.ExecContext(ctx, "UPDATE bridge_enrollments SET device_id=? WHERE code_hash=?", deviceID, codeHash); err != nil {
+		log.Printf("enroll bind device: %v", err)
+	}
+
+	json.NewEncoder(w).Encode(map[string]any{
+		"ok":           true,
+		"device_id":    deviceID,
+		"device_token": deviceToken,
+	})
+}
+
+// ---------- 桥通道骨架（安卓桥 App 长连接） ----------
+//
+// 本骨架只提供桥注册/鉴权、心跳保活、连接注册表、指令下发与结果回传的
+// 通道与消息格式；当前不登记任何真实设备能力（摄像头/相册/锁屏/操控/
+// 外设等仍走外部工具空白插座）。具体受控动作按放权档位逐项接入。
+
+// bridgeHeartbeatTimeout 心跳超时：超过该时长未收到消息视为离线。
+const bridgeHeartbeatTimeout = 60 * time.Second
+
+// bridgeDevice 桥上报的设备身份信息。
+type bridgeDevice struct {
+	DeviceID     string          `json:"device_id"`
+	Model        string          `json:"model,omitempty"`
+	AppVersion   string          `json:"app_version,omitempty"`
+	OS           string          `json:"os,omitempty"`
+	Capabilities json.RawMessage `json:"capabilities,omitempty"`
+}
+
+// bridgeMessage 桥与后端之间的长连接消息。
+// 上行：hello / heartbeat / result / event；下行：welcome / heartbeat_ack / command / error。
+type bridgeMessage struct {
+	Type    string          `json:"type"`
+	ID      string          `json:"id,omitempty"`
+	Device  bridgeDevice    `json:"device,omitempty"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+	Status  string          `json:"status,omitempty"`
+	Message string          `json:"message,omitempty"`
+}
+
+type bridgeConn struct {
+	deviceID   string
+	device     bridgeDevice
+	conn       *websocket.Conn
+	db         *sql.DB
+	registered time.Time
+	lastSeen   time.Time
+	send       chan []byte
+}
+
+var (
+	bridgeRegMu sync.RWMutex
+	bridgeReg   = map[string]*bridgeConn{}
+)
+
+func registerBridge(c *bridgeConn) {
+	bridgeRegMu.Lock()
+	defer bridgeRegMu.Unlock()
+	// 同一设备重连：替换旧连接并释放其写循环。
+	if old, ok := bridgeReg[c.deviceID]; ok {
+		close(old.send)
+		_ = old.conn.Close()
+	}
+	bridgeReg[c.deviceID] = c
+}
+
+func unregisterBridge(c *bridgeConn) {
+	bridgeRegMu.Lock()
+	defer bridgeRegMu.Unlock()
+	if cur, ok := bridgeReg[c.deviceID]; ok && cur == c {
+		delete(bridgeReg, c.deviceID)
+	}
+}
+
+// dispatchBridgeCommand 向指定桥下发一条指令（骨架预留，当前无调用方）。
+// 命令具体参数由后续接入的受控工具按档位生成；不可达返回 false。
+func dispatchBridgeCommand(deviceID, commandID string, payload json.RawMessage) bool {
+	bridgeRegMu.RLock()
+	c, ok := bridgeReg[deviceID]
+	bridgeRegMu.RUnlock()
+	if !ok {
+		return false
+	}
+	msg, _ := json.Marshal(bridgeMessage{
+		Type:    "command",
+		ID:      commandID,
+		Payload: payload,
+	})
+	select {
+	case c.send <- msg:
+		return true
+	default:
+		return false
+	}
+}
+
+func bridgeSend(c *bridgeConn, msg bridgeMessage) {
+	data, _ := json.Marshal(msg)
+	select {
+	case c.send <- data:
+	default:
+	}
+}
+
+// bridgeWSHandler 桥长连接握手与消息回路。
+func bridgeWSHandler(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("bridge ws openDB: %v", err)
+		http.Error(w, "数据库暂不可用", http.StatusServiceUnavailable)
+		return
+	}
+
+	deviceID, ok := verifyDeviceToken(ctx, db, bearerToken(r))
+	if !ok {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	c := &bridgeConn{
+		deviceID:   deviceID,
+		db:         db,
+		registered: time.Now(),
+		lastSeen:   time.Now(),
+		send:       make(chan []byte, 16),
+	}
+	defer func() {
+		unregisterBridge(c)
+		close(c.send)
+	}()
+
+	// 写循环：把待发消息写入 WS，channel 关闭后退出。
+	go func() {
+		for msg := range c.send {
+			_ = conn.WriteMessage(websocket.TextMessage, msg)
+		}
+	}()
+
+	// 读循环：处理 hello / heartbeat / result / event。
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(bridgeHeartbeatTimeout))
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		c.lastSeen = time.Now()
+
+		var msg bridgeMessage
+		if json.Unmarshal(raw, &msg) != nil {
+			bridgeSend(c, bridgeMessage{Type: "error", Message: "消息格式无法解析"})
+			continue
+		}
+		switch msg.Type {
+		case "hello":
+			c.device = msg.Device
+			c.device.DeviceID = c.deviceID // 以握手令牌校验出的设备为准，不接受端上自报 ID
+			now := time.Now().UTC().Format(time.RFC3339)
+			capJSON := msg.Device.Capabilities
+			if len(capJSON) == 0 || string(capJSON) == "null" {
+				capJSON = json.RawMessage(`[]`)
+			}
+			if c.db != nil {
+				_, _ = c.db.ExecContext(context.Background(),
+					"UPDATE bridge_devices SET model=?, app_version=?, os=?, capabilities=?, last_seen=? WHERE device_id=?",
+					c.device.Model, c.device.AppVersion, c.device.OS, string(capJSON), now, c.deviceID)
+			}
+			registerBridge(c)
+			bridgeSend(c, bridgeMessage{Type: "welcome", ID: msg.ID, Device: c.device, Message: "桥已上线"})
+		case "heartbeat":
+			bridgeSend(c, bridgeMessage{Type: "heartbeat_ack", ID: msg.ID})
+		case "result":
+			// 关联命令回填回执；终态命令不覆盖。命令 ID 取帧 ID，结果体在 Payload。
+			var res struct {
+				OK       bool            `json:"ok"`
+				Result   json.RawMessage `json:"result"`
+				Error    string          `json:"error"`
+				Artifact json.RawMessage `json:"artifact"`
+			}
+			_ = json.Unmarshal(msg.Payload, &res)
+			cmdID := msg.ID
+			if c.db != nil && cmdID != "" {
+				filled, ferr := fillCommandResult(context.Background(), c.db, cmdID, res.OK, res.Result, res.Artifact, res.Error)
+				if ferr != nil {
+					log.Printf("bridge fill result %s: %v", cmdID, ferr)
+					bridgeSend(c, bridgeMessage{Type: "error", ID: cmdID, Message: "回执回填失败"})
+				} else {
+					bridgeSend(c, bridgeMessage{Type: "result_ack", ID: cmdID, Status: filled.Status})
+				}
+			} else {
+				bridgeSend(c, bridgeMessage{Type: "heartbeat_ack", ID: msg.ID})
+			}
+		case "event":
+			// 桥侧主动事件占位，后续按事件类型接入。
+		default:
+			bridgeSend(c, bridgeMessage{Type: "error", ID: msg.ID, Message: "未知消息类型"})
+		}
+	}
+}
+
+// bridgeStatusHandler 返回当前在线桥列表（带鉴权）。
+func bridgeStatusHandler(w http.ResponseWriter, r *http.Request) {
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	type bridgeStatus struct {
+		DeviceID     string          `json:"device_id"`
+		Model        string          `json:"model,omitempty"`
+		AppVersion   string          `json:"app_version,omitempty"`
+		Capabilities json.RawMessage `json:"capabilities,omitempty"`
+		OnlineAt     time.Time       `json:"online_at"`
+		LastSeen     time.Time       `json:"last_seen"`
+	}
+	bridgeRegMu.RLock()
+	list := make([]bridgeStatus, 0, len(bridgeReg))
+	for _, c := range bridgeReg {
+		list = append(list, bridgeStatus{
+			DeviceID:     c.deviceID,
+			Model:        c.device.Model,
+			AppVersion:   c.device.AppVersion,
+			Capabilities: c.device.Capabilities,
+			OnlineAt:     c.registered,
+			LastSeen:     c.lastSeen,
+		})
+	}
+	bridgeRegMu.RUnlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(map[string]any{"bridges": list, "count": len(list)})
+}
+
+// allowedDataTables 前端页面可读/写的业务表白名单；桥设备/命令等敏感表不在内。
+var allowedDataTables = map[string]bool{
+	"app_settings": true, "worldbook": true, "memory_items": true,
+	"memory_summaries": true, "reminders": true, "health_records": true,
+	"study_tasks": true, "anniversaries": true, "core_rules": true,
+	"scene_turns": true, "chat_history": true, "diary": true,
+	"study_reports": true, "scenes": true, "persona_proposals": true,
+	"audit_log": true, "ledger": true, "cycle_records": true,
+	"timeline_events": true, "vital_signs": true,
+}
+
+var dataTableRe = regexp.MustCompile(`(?i)(?:FROM|INTO|UPDATE|JOIN)\s+([a-z_][a-z0-9_]*)`)
+
+// sqlKeywords 过滤 upsert 等语法里被正则误捕获的关键字（如 DO UPDATE SET 的 SET）。
+var sqlKeywords = map[string]bool{
+	"set": true, "values": true, "where": true, "and": true, "or": true, "on": true,
+	"do": true, "as": true, "from": true, "into": true, "update": true, "join": true,
+	"order": true, "by": true, "group": true, "limit": true, "in": true, "not": true,
+	"null": true, "like": true, "asc": true, "desc": true, "datetime": true, "date": true,
+	"now": true, "localtime": true, "excluded": true, "conflict": true, "count": true,
+	"select": true, "insert": true, "delete": true, "inner": true, "left": true,
+	"right": true, "outer": true, "using": true, "between": true, "having": true,
+}
+
+// normalizeDataArg 还原前端 Tiana 风格参数（{type,value}）为 Go 原生值。
+func normalizeDataArg(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	t, _ := m["type"].(string)
+	val, has := m["value"]
+	switch t {
+	case "null":
+		return nil
+	case "integer":
+		if has {
+			if n, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(val)), 64); err == nil {
+				return int64(n)
+			}
+		}
+	case "float":
+		if has {
+			if n, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(val)), 64); err == nil {
+				return n
+			}
+		}
+	case "text":
+		if has {
+			return fmt.Sprint(val)
+		}
+	}
+	return v
+}
+
+func normalizeScanVal(v any) any {
+	switch t := v.(type) {
+	case []byte:
+		return string(t)
+	case string:
+		return t
+	case nil:
+		return nil
+	default:
+		return t
+	}
+}
+
+// dataQueryHandler 给前端页面提供自有库的读写代理：替换旧 Tiana hrana-v3 直连。
+// 鉴权走 BRIDGE_TOKEN；表白名单 + 单语句 + 参数化绑定，避免裸 SQL 越权。
+func dataQueryHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		SQL  string          `json:"sql"`
+		Args []json.RawMessage `json:"args"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "请求体解析失败", http.StatusBadRequest)
+		return
+	}
+	sqlText := strings.TrimSpace(req.SQL)
+	if sqlText == "" {
+		http.Error(w, "缺少 SQL", http.StatusBadRequest)
+		return
+	}
+	// 单语句防护：除末尾分号外不允许再出现分号。
+	trimmed := strings.TrimSuffix(sqlText, ";")
+	if strings.Contains(trimmed, ";") {
+		http.Error(w, "禁止多语句执行", http.StatusBadRequest)
+		return
+	}
+	// 表白名单校验（先排除被正则误捕获的 SQL 关键字）。
+	for _, mm := range dataTableRe.FindAllStringSubmatch(sqlText, -1) {
+		cand := strings.ToLower(mm[1])
+		if sqlKeywords[cand] {
+			continue
+		}
+		if !allowedDataTables[cand] {
+			http.Error(w, "禁止访问表: "+mm[1], http.StatusForbidden)
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("dataQuery openDB: %v", err)
+		http.Error(w, "数据库暂不可用", http.StatusServiceUnavailable)
+		return
+	}
+
+	args := make([]any, 0, len(req.Args))
+	for _, raw := range req.Args {
+		var v any
+		if json.Unmarshal(raw, &v) != nil {
+			v = nil
+		}
+		args = append(args, normalizeDataArg(v))
+	}
+
+	upper := strings.ToUpper(trimmed)
+	encode := func(payload any) {
+		json.NewEncoder(w).Encode(payload)
+	}
+
+	if strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH") {
+		rows, err := db.QueryContext(ctx, sqlText, args...)
+		if err != nil {
+			log.Printf("dataQuery query: %v", err)
+			http.Error(w, "查询失败", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+		cols, err := rows.Columns()
+		if err != nil {
+			http.Error(w, "读取列失败", http.StatusInternalServerError)
+			return
+		}
+		out := make([]map[string]any, 0)
+		for rows.Next() {
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				http.Error(w, "扫描结果失败", http.StatusInternalServerError)
+				return
+			}
+			m := make(map[string]any, len(cols))
+			for i, c := range cols {
+				m[c] = normalizeScanVal(vals[i])
+			}
+			out = append(out, m)
+		}
+		encode(map[string]any{"rows": out, "affectedRows": 0})
+		return
+	}
+
+	res, err := db.ExecContext(ctx, sqlText, args...)
+	if err != nil {
+		// 前端冗余的“补列”迁移会重复 ADD COLUMN；库内已有列时按幂等成功忽略。
+		if strings.Contains(err.Error(), "duplicate column name") {
+			log.Printf("dataQuery ignore duplicate column: %v", err)
+			encode(map[string]any{"rows": []map[string]any{}, "affectedRows": 0})
+			return
+		}
+		log.Printf("dataQuery exec: %v", err)
+		http.Error(w, "写入失败", http.StatusInternalServerError)
+		return
+	}
+	affected, _ := res.RowsAffected()
+	encode(map[string]any{"rows": []map[string]any{}, "affectedRows": affected})
+}
+
 func healthHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
@@ -1881,13 +3017,406 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// toolInvokeHandler 供前端宫格直接调用某个已登记工具，复用聊天回路同一套执行与权限判定。
+func toolInvokeHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "请求体解析失败", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		http.Error(w, "缺少工具名", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("toolInvoke openDB: %v", err)
+		http.Error(w, "数据库不可用", http.StatusInternalServerError)
+		return
+	}
+
+	settings, _ := loadSettings(ctx, db)
+	perms := readPerms(settings)
+
+	raw, _ := json.Marshal(req.Arguments)
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = json.RawMessage(`{}`)
+	}
+	act, result, execErr := executeTool(ctx, db, perms, name, raw)
+	if execErr != nil {
+		log.Printf("toolInvoke %s: %v", name, execErr)
+	}
+	json.NewEncoder(w).Encode(map[string]any{
+		"ok":      act.OK,
+		"blocked": act.Blocked,
+		"pending": act.PendingApproval,
+		"message": act.Message,
+		"title":   act.Title,
+		"tool":    act.Tool,
+		"result":  result,
+	})
+}
+
+// devPatchesHandler 列出后端改动补丁（含完整内容），供审批面板读取。
+func devPatchesHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "仅支持 GET", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("devPatches openDB: %v", err)
+		http.Error(w, "数据库不可用", http.StatusServiceUnavailable)
+		return
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, target_file, title, description, old_content, new_content, status, note, result, created_at, decided_at, applied_at
+		 FROM dev_patches ORDER BY id DESC LIMIT 100`)
+	if err != nil {
+		log.Printf("devPatches query: %v", err)
+		http.Error(w, "读取补丁失败", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var p struct {
+			ID          int64
+			TargetFile  sql.NullString
+			Title       sql.NullString
+			Description sql.NullString
+			OldContent  sql.NullString
+			NewContent  sql.NullString
+			Status      sql.NullString
+			Note        sql.NullString
+			Result      sql.NullString
+			CreatedAt   sql.NullString
+			DecidedAt   sql.NullString
+			AppliedAt   sql.NullString
+		}
+		if err := rows.Scan(&p.ID, &p.TargetFile, &p.Title, &p.Description, &p.OldContent, &p.NewContent, &p.Status, &p.Note, &p.Result, &p.CreatedAt, &p.DecidedAt, &p.AppliedAt); err != nil {
+			http.Error(w, "扫描补丁失败", http.StatusInternalServerError)
+			return
+		}
+		out = append(out, map[string]any{
+			"id":          p.ID,
+			"target_file": p.TargetFile.String,
+			"title":       p.Title.String,
+			"description": p.Description.String,
+			"old_content": p.OldContent.String,
+			"new_content": p.NewContent.String,
+			"status":      p.Status.String,
+			"note":        p.Note.String,
+			"result":      p.Result.String,
+			"created_at":  p.CreatedAt.String,
+			"decided_at":  p.DecidedAt.String,
+			"applied_at": p.AppliedAt.String,
+		})
+	}
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "patches": out})
+}
+
+// devPatchDecisionHandler 审批一条补丁：approve 进入待部署，reject 驳回。
+func devPatchDecisionHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	patchID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil {
+		http.Error(w, "补丁 id 不合法", http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Decision string `json:"decision"`
+		Note     string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "请求体解析失败", http.StatusBadRequest)
+		return
+	}
+	decision := strings.TrimSpace(req.Decision)
+	if decision != "approve" && decision != "reject" {
+		http.Error(w, "decision 仅支持 approve / reject", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("devPatchDecision openDB: %v", err)
+		http.Error(w, "数据库不可用", http.StatusServiceUnavailable)
+		return
+	}
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	status := "approved"
+	if decision == "reject" {
+		status = "rejected"
+	}
+	res, err := db.ExecContext(ctx,
+		`UPDATE dev_patches SET status=?, note=?, decided_at=? WHERE id=? AND status='pending'`,
+		status, strings.TrimSpace(req.Note), now, patchID)
+	if err != nil {
+		log.Printf("devPatchDecision update: %v", err)
+		http.Error(w, "审批更新失败", http.StatusInternalServerError)
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "message": "补丁不存在或已处理"})
+		return
+	}
+	writeAudit(ctx, db, "dev_patches", patchID, "dev_patch_"+status, strings.TrimSpace(req.Note))
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": status, "id": patchID})
+}
+
+// deployPendingHandler 供受控部署脚本拉取最早一条已批准、待部署的补丁。
+// 后端进程本身不执行编译/重启，仅经此接口把补丁交给独立 root 定时脚本。
+func deployPendingHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "仅支持 GET", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("deployPending openDB: %v", err)
+		http.Error(w, "数据库不可用", http.StatusServiceUnavailable)
+		return
+	}
+	var target, title, content sql.NullString
+	var pid int64
+	row := db.QueryRowContext(ctx,
+		`SELECT id, target_file, new_content, title FROM dev_patches
+		 WHERE status='approved' ORDER BY id ASC LIMIT 1`)
+	if err := row.Scan(&pid, &target, &content, &title); err == sql.ErrNoRows {
+		json.NewEncoder(w).Encode(map[string]any{"ok": true, "patch": nil})
+		return
+	} else if err != nil {
+		log.Printf("deployPending query: %v", err)
+		http.Error(w, "读取待部署补丁失败", http.StatusInternalServerError)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "patch": map[string]any{
+		"id":          pid,
+		"target_file": target.String,
+		"title":       title.String,
+		"new_content": content.String,
+	}})
+}
+
+// deployResultHandler 由部署脚本回写单条补丁的最终部署结果（applied/failed）。
+func deployResultHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID     int64  `json:"id"`
+		Status string `json:"status"`
+		Result string `json:"result"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "请求体解析失败", http.StatusBadRequest)
+		return
+	}
+	status := strings.TrimSpace(req.Status)
+	if status != "applied" && status != "failed" {
+		http.Error(w, "status 仅支持 applied / failed", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	db, err := openDB(ctx)
+	if err != nil {
+		log.Printf("deployResult openDB: %v", err)
+		http.Error(w, "数据库不可用", http.StatusServiceUnavailable)
+		return
+	}
+	now := time.Now().Format("2006-01-02 15:04:05")
+	res, err := db.ExecContext(ctx,
+		`UPDATE dev_patches SET status=?, result=?, applied_at=? WHERE id=? AND status='approved'`,
+		status, strings.TrimSpace(req.Result), now, req.ID)
+	if err != nil {
+		log.Printf("deployResult update: %v", err)
+		http.Error(w, "结果回写失败", http.StatusInternalServerError)
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "message": "补丁不存在或不在待部署状态"})
+		return
+	}
+	writeAudit(ctx, db, "dev_patches", req.ID, "dev_patch_"+status, strings.TrimSpace(req.Result))
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": status, "id": req.ID})
+}
+
+// ---------- 文件上传 / 读取（头像、背景图、聊天附件） ----------
+
+var uploadExt = map[string]string{
+	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+	".gif": "image/gif", ".webp": "image/webp",
+}
+
+func uploadDir() string {
+	if d := strings.TrimSpace(os.Getenv("UPLOAD_DIR")); d != "" {
+		return d
+	}
+	return "/opt/companion-backend/data/uploads"
+}
+
+// uploadHandler 接收 multipart 图片文件，落盘到 uploads 目录，返回相对 path。
+func uploadHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !authorized(r) {
+		http.Error(w, "未授权", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20) // 8MB 上限
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		http.Error(w, "上传解析失败", http.StatusBadRequest)
+		return
+	}
+	fh, hdr, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "缺少文件", http.StatusBadRequest)
+		return
+	}
+	defer fh.Close()
+	ext := strings.ToLower(filepath.Ext(hdr.Filename))
+	ct, ok := uploadExt[ext]
+	if !ok {
+		http.Error(w, "仅支持图片文件", http.StatusBadRequest)
+		return
+	}
+	dir := uploadDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("upload mkdir: %v", err)
+		http.Error(w, "存储目录不可用", http.StatusInternalServerError)
+		return
+	}
+	randHex, err := randomHex(8)
+	if err != nil {
+		http.Error(w, "生成文件名失败", http.StatusInternalServerError)
+		return
+	}
+	name := fmt.Sprintf("%d-%s%s", time.Now().UnixMilli(), randHex, ext)
+	dst := filepath.Join(dir, name)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		log.Printf("upload open: %v", err)
+		http.Error(w, "保存失败", http.StatusInternalServerError)
+		return
+	}
+	if _, err := io.Copy(out, fh); err != nil {
+		out.Close()
+		http.Error(w, "保存失败", http.StatusInternalServerError)
+		return
+	}
+	out.Close()
+	json.NewEncoder(w).Encode(map[string]any{
+		"ok":           true,
+		"path":         "uploads/" + name,
+		"url":          "/api/file/" + name,
+		"content_type": ct,
+	})
+}
+
+// fileHandler 按文件名读取已上传图片；文件名随机不可枚举，图片直出不重复鉴权。
+func fileHandler(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
+		http.Error(w, "文件不存在", http.StatusNotFound)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	ct, ok := uploadExt[ext]
+	if !ok {
+		http.Error(w, "文件不存在", http.StatusNotFound)
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(uploadDir(), name))
+	if err != nil {
+		http.Error(w, "文件不存在", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Write(data)
+}
+
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/api/chat", chatHandler)
 	mux.HandleFunc("/api/chat/ws", wsChatHandler)
 	mux.HandleFunc("/api/models", modelsHandler)
+	mux.HandleFunc("/api/tool-catalog", toolCatalogHandler)
+	mux.HandleFunc("/api/data/query", dataQueryHandler)
+	mux.HandleFunc("/api/tool/invoke", toolInvokeHandler)
 	mux.HandleFunc("/api/approve", approveHandler)
+	mux.HandleFunc("GET /api/dev/patches", devPatchesHandler)
+	mux.HandleFunc("POST /api/dev/patches/{id}/decision", devPatchDecisionHandler)
+	mux.HandleFunc("GET /api/dev/deploy-pending", deployPendingHandler)
+	mux.HandleFunc("POST /api/dev/deploy-result", deployResultHandler)
+	mux.HandleFunc("POST /api/upload", uploadHandler)
+	mux.HandleFunc("GET /api/file/{name}", fileHandler)
+	mux.HandleFunc("/api/bridge/ws", bridgeWSHandler)
+	mux.HandleFunc("/api/bridge/status", bridgeStatusHandler)
+	mux.HandleFunc("/api/bridge/enrollment", bridgeEnrollmentHandler)
+	mux.HandleFunc("/api/bridge/enroll", bridgeEnrollHandler)
+	mux.HandleFunc("POST /api/bridge/commands", bridgeCommandCreateHandler)
+	mux.HandleFunc("GET /api/bridge/commands", bridgeCommandListHandler)
+	mux.HandleFunc("GET /api/bridge/commands/{id}", bridgeCommandGetHandler)
+	mux.HandleFunc("POST /api/bridge/commands/{id}/cancel", bridgeCommandCancelHandler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go sweepExpiredCommands(ctx)
 
 	port := os.Getenv("PORT")
 	if port == "" {
